@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDF Ingestion</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <p class="eyebrow">INGESTION WORKSPACE</p>
+      <h1>PDF ingestion console</h1>
+      <p class="muted">Upload documents, monitor processing, and inspect sentence chunks, tables, and OCR output.</p>
+    </header>
+
+    <section class="card upload-card">
+      <form id="upload-form">
+        <label class="field-label" for="domain-select">Domain
+          <select id="domain-select" required>
+            <option value="">Select a domain</option>
+            <option value="education">education</option>
+            <option value="entertainment">entertainment</option>
+            <option value="historical">historical</option>
+            <option value="news">news</option>
+            <option value="blogs">blogs</option>
+            <option value="wikipedia">wikipedia</option>
+            <option value="common_crawl">common_crawl</option>
+            <option value="reddit">reddit</option>
+            <option value="__other__">Other (create new domain)</option>
+          </select>
+        </label>
+        <label id="custom-domain-fields" class="custom-domain-fields hidden">New domain
+          <input id="custom-domain" class="text-input" type="text" maxlength="64" placeholder="e.g. legal_documents">
+        </label>
+        <label class="field-label document-id-field" for="document-id-input">Document ID
+          <input id="document-id-input" class="text-input" type="text" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" placeholder="Optional; generated if blank">
+        </label>
+        <label class="dropzone" for="pdf-file">
+          <input id="pdf-file" type="file" multiple required>
+          <strong>Choose files</strong>
+          <span id="file-name">or drop one or more files here</span>
+        </label>
+        <button id="upload-button" type="submit">Upload and process files</button>
+      </form>
+      <p id="message" class="message" role="status"></p>
+    </section>
+
+    <section class="card source-card">
+      <div class="section-heading"><div><p class="eyebrow">REMOTE SOURCES</p><h2>Extract from a URL</h2></div><span class="badge">same pipeline</span></div>
+      <p class="muted">Remote content is fetched, assigned to the selected domain, and processed into sentence records.</p>
+      <form id="url-form" class="source-form">
+        <input id="source-url" class="text-input" type="url" placeholder="https://example.com/article" required>
+        <input id="source-document-id" class="text-input" type="text" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" placeholder="Optional document ID">
+        <button id="url-button" type="submit">Extract URL</button>
+      </form>
+      <div class="source-divider"><span>Wikipedia crawler</span></div>
+      <form id="wiki-form" class="source-form">
+        <input id="wiki-title" class="text-input" type="text" placeholder="Article title, e.g. India" required>
+        <input id="wiki-language" class="text-input source-small-input" type="text" value="en" maxlength="12" placeholder="Language">
+        <input id="wiki-depth" class="text-input source-small-input" type="number" min="0" max="2" value="0" title="Crawl depth">
+        <input id="wiki-pages" class="text-input source-small-input" type="number" min="1" max="25" value="5" title="Maximum pages">
+        <button id="wiki-button" type="submit">Crawl Wikipedia</button>
+      </form>
+      <p id="source-message" class="message" role="status"></p>
+    </section>
+
+    <section id="batch-panel" class="card hidden">
+      <div class="section-heading"><div><p class="eyebrow">BATCH STATUS</p><h2 id="batch-id">—</h2></div><span id="batch-status-badge" class="badge">queued</span></div>
+      <div class="stats batch-stats">
+        <div><span>Domain</span><strong id="batch-domain">—</strong></div>
+        <div><span>Documents</span><strong id="batch-doc-count">0 / 0</strong></div>
+        <div><span>Sentences</span><strong id="batch-sentence-count">0</strong></div>
+        <div><span>Unique / duplicate</span><strong id="batch-unique-count">0 / 0</strong></div>
+      </div>
+      <div id="batch-documents" class="batch-documents"></div>
+      <div class="toolbar">
+        <button id="export-batch" class="secondary-button" type="button">Export batch to Parquet</button>
+        <button id="export-domain" class="secondary-button" type="button">Export domain to Parquet</button>
+      </div>
+      <p id="batch-message" class="message" role="status"></p>
+    </section>
+
+    <section id="job-panel" class="card hidden">
+      <div class="section-heading"><div><p class="eyebrow">DOCUMENT STATUS</p><h2 id="document-name">—</h2><code id="document-id">—</code></div><span id="status-badge" class="badge">queued</span></div>
+      <div class="stats">
+        <div><span>Progress</span><strong id="progress">0%</strong></div>
+        <div><span>Pages</span><strong id="pages">0 / 0</strong></div>
+        <div><span>Latency</span><strong id="latency">—</strong></div>
+        <div><span>Job ID</span><strong id="job-id">—</strong></div>
+      </div>
+      <div class="document-id-row"><span>Document ID</span><button id="copy-document-id" class="copy-button" type="button">Copy ID</button></div>
+      <div class="progress-track"><div id="progress-bar"></div></div>
+      <div id="document-quality" class="quality-summary"></div>
+      <p id="job-error" class="error"></p>
+    </section>
+
+    <section id="results" class="hidden">
+      <div class="tabs">
+        <button class="tab active" data-tab="chunks">Sentence chunks</button>
+        <button class="tab" data-tab="tables">Tables</button>
+        <button class="tab" data-tab="images">OCR images</button>
+      </div>
+      <div id="chunks" class="result-panel card"></div>
+      <div id="tables" class="result-panel card hidden"></div>
+      <div id="images" class="result-panel card hidden"></div>
+    </section>
+
+    <section class="card search-card">
+      <div class="section-heading"><div><p class="eyebrow">OPTIONAL</p><h2>Semantic search</h2></div></div>
+      <div class="id-form"><input id="search-input" class="text-input" type="search" placeholder="Search indexed sentences"><button id="search-button" type="button">Search</button></div>
+      <p id="search-message" class="message" role="status"></p>
+      <div id="search-results"></div>
+    </section>
+  </main>
+  <script src="/app.js?v=20261218-2"></script>
+</body>
+</html>

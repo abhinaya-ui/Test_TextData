@@ -1,0 +1,5 @@
+# Optional semantic-search dependencies. Install only when EMBEDDING_ENABLED=true.
+# The PyTorch CPU index prevents NVIDIA CUDA wheels on CPU-only deployments.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+sentence-transformers>=3,<6
