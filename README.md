@@ -274,10 +274,6 @@ and the deduplication tests.
 
 ## Notes
 
-- Password-protected PDFs are rejected because no password workflow exists.
-- Tables spanning multiple pages are marked with continuation metadata when
-  adjacent pages expose the same table signature; physical merging remains a
-  downstream policy decision.
 - OCR quality depends on the source document and installed OCR runtime.
 - Existing Redis records survive application restarts, so historical document
   metadata can reappear when the API requests it.
