@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from app.core.config import get_settings
 from app.core.domains import DEFAULT_DOMAIN_ID, require_supported_domain
-from app.core.state import count_jobs, now, update
+from app.core.state import count_jobs, get, now, update
 from app.ingestion.store import IngestionStore
 from app.api.schemas.responses import BatchUploadResponse, UploadResponse
 from app.workers.celery_app import celery_app
@@ -20,11 +20,17 @@ logger = logging.getLogger(__name__)
 
 def _queue_job(job_id: str | None) -> None:
     if job_id and get_settings().queue_backend == "celery":
+        # Website crawl jobs must run the crawl task; sending them to
+        # process_document means the crawler never starts.
+        job = get("job", job_id) or {}
+        is_crawl = job.get("task_type") == "website_crawl"
+        task_name = "pdf_ingestion.crawl_website" if is_crawl else "pdf_ingestion.process_document"
+        task_prefix = "crawl-website" if is_crawl else "process-document"
         try:
             celery_app.send_task(
-                "pdf_ingestion.process_document",
+                task_name,
                 args=[job_id],
-                task_id=f"process-document-{job_id}",
+                task_id=f"{task_prefix}-{job_id}",
             )
         except Exception as exc:
             logger.error("Celery dispatch failed", extra={"job_id": job_id, "error_code": "queue_dispatch_failed"})

@@ -1,7 +1,9 @@
 """Append-only Parquet datasets used as the application data store.
 
 Mutable workflow state belongs in Redis. Parquet is used for durable,
-append-only document, page, sentence, duplicate, error and export datasets.
+append-only sentence, duplicate, error, table, image and export datasets.
+Page-level extraction is kept in document/job state and is not written as a
+separate Parquet dataset.
 Each logical dataset is a directory of immutable part files so ingestion does
 not repeatedly rewrite a complete corpus.
 """
@@ -13,7 +15,6 @@ import os
 import uuid
 import hashlib
 import time
-import fcntl
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -37,17 +38,16 @@ class ParquetStore:
         domain_id = _domain_for(values)
         directory = self._directory(dataset, domain_id)
         directory.mkdir(parents=True, exist_ok=True)
-        with self._directory_lock(directory):
-            target = directory / f"part-{name}.parquet" if name else None
-            if name and target is not None and not target.exists():
-                existing = list(self.iter_rows(dataset, domain_id=domain_id))
-                if any(row.get("_write_key") == name for row in existing):
-                    remaining = [row for row in existing if row.get("_write_key") != name]
-                    for part in directory.glob("part-*.parquet"):
-                        part.unlink(missing_ok=True)
-                    if remaining:
-                        self._append_unlocked(dataset, directory, remaining, name="rebuild")
-            self._append_unlocked(dataset, directory, values, name)
+        target = directory / f"part-{name}.parquet" if name else None
+        if name and target is not None and not target.exists():
+            existing = list(self.iter_rows(dataset, domain_id=domain_id))
+            if any(row.get("_write_key") == name for row in existing):
+                remaining = [row for row in existing if row.get("_write_key") != name]
+                for part in directory.glob("part-*.parquet"):
+                    part.unlink(missing_ok=True)
+                if remaining:
+                    self._append_unlocked(dataset, directory, remaining, name="rebuild")
+        self._append_unlocked(dataset, directory, values, name)
         self._maybe_compact_unlocked(dataset, directory)
         return len(values)
 
@@ -58,21 +58,20 @@ class ParquetStore:
         domain_id = _domain_for(values)
         directory = self._directory(dataset, domain_id)
         directory.mkdir(parents=True, exist_ok=True)
-        with self._directory_lock(directory):
-            index = self._key_index(directory, dataset, keys)
-            unique = []
-            new_tokens = []
-            for row in values:
-                token = self._key_token(row, keys)
-                marker = index / token
-                if marker.exists():
-                    continue
-                unique.append(row)
-                new_tokens.append(token)
-            if unique:
-                self._append_unlocked(dataset, directory, unique)
-                for token in new_tokens:
-                    (index / token).touch(exist_ok=True)
+        index = self._key_index(directory, dataset, keys)
+        unique = []
+        new_tokens = []
+        for row in values:
+            token = self._key_token(row, keys)
+            marker = index / token
+            if marker.exists():
+                continue
+            unique.append(row)
+            new_tokens.append(token)
+        if unique:
+            self._append_unlocked(dataset, directory, unique)
+            for token in new_tokens:
+                (index / token).touch(exist_ok=True)
         return unique
 
     def _append_unlocked(self, dataset: str, directory: Path, values: list[dict], name: str | None = None) -> None:
@@ -143,30 +142,29 @@ class ParquetStore:
         directory = self._directory(dataset, domain_id)
         if not directory.exists():
             return {"dataset": dataset, "domain_id": domain_id, "compacted": False, "parts": 0}
-        with self._directory_lock(directory):
-            parts = sorted(directory.glob("part-*.parquet"))
-            limit = max_parts or int(getattr(get_settings(), "parquet_compaction_parts", 20))
-            if len(parts) <= limit:
-                return {"dataset": dataset, "domain_id": domain_id, "compacted": False, "parts": len(parts)}
-            schema = schema_for(dataset)
-            row_count = 0; chunk = []; output_parts = 0
-            for part in parts:
-                for batch in pq.ParquetFile(part).iter_batches(batch_size=min(5000, target_rows)):
-                    chunk.extend(_coerce_legacy_rows(batch.to_pylist(), schema))
-                    while len(chunk) >= max(1, target_rows):
-                        write_rows = rows_for_schema(chunk[:target_rows], schema)
-                        chunk = chunk[target_rows:]
-                        table = pa.Table.from_pylist(write_rows, schema=schema)
-                        row_count += len(write_rows); output_parts += 1
-                        self._write_compaction_part(directory, dataset, table, output_parts)
-            if chunk:
-                table = pa.Table.from_pylist(rows_for_schema(chunk, schema), schema=schema)
-                row_count += len(chunk); output_parts += 1
-                self._write_compaction_part(directory, dataset, table, output_parts)
-            for part in parts:
-                part.unlink(missing_ok=True)
-            return {"dataset": dataset, "domain_id": domain_id, "compacted": True,
-                    "old_parts": len(parts), "rows": row_count}
+        parts = sorted(directory.glob("part-*.parquet"))
+        limit = max_parts or int(getattr(get_settings(), "parquet_compaction_parts", 20))
+        if len(parts) <= limit:
+            return {"dataset": dataset, "domain_id": domain_id, "compacted": False, "parts": len(parts)}
+        schema = schema_for(dataset)
+        row_count = 0; chunk = []; output_parts = 0
+        for part in parts:
+            for batch in pq.ParquetFile(part).iter_batches(batch_size=min(5000, target_rows)):
+                chunk.extend(_coerce_legacy_rows(batch.to_pylist(), schema))
+                while len(chunk) >= max(1, target_rows):
+                    write_rows = rows_for_schema(chunk[:target_rows], schema)
+                    chunk = chunk[target_rows:]
+                    table = pa.Table.from_pylist(write_rows, schema=schema)
+                    row_count += len(write_rows); output_parts += 1
+                    self._write_compaction_part(directory, dataset, table, output_parts)
+        if chunk:
+            table = pa.Table.from_pylist(rows_for_schema(chunk, schema), schema=schema)
+            row_count += len(chunk); output_parts += 1
+            self._write_compaction_part(directory, dataset, table, output_parts)
+        for part in parts:
+            part.unlink(missing_ok=True)
+        return {"dataset": dataset, "domain_id": domain_id, "compacted": True,
+                "old_parts": len(parts), "rows": row_count}
 
     def _write_compaction_part(self, directory: Path, dataset: str, table: pa.Table, index: int) -> None:
         metadata = dict(table.schema.metadata or {})
@@ -205,18 +203,6 @@ class ParquetStore:
             if path.exists() and path.stat().st_mtime < cutoff:
                 path.unlink(missing_ok=True); removed += 1
         return removed
-
-    def _directory_lock(self, directory: Path):
-        directory.mkdir(parents=True, exist_ok=True)
-        handle = (directory / ".write.lock").open("a+")
-        class Lock:
-            def __enter__(self_nonlocal):
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                return self_nonlocal
-            def __exit__(self_nonlocal, *_):
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                handle.close()
-        return Lock()
 
     def _key_index(self, directory: Path, dataset: str, keys: tuple[str, ...]) -> Path:
         index = directory / ".keys"

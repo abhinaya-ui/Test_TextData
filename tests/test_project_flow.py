@@ -117,6 +117,28 @@ def test_store_accepts_non_pdf_and_preserves_extension(tmp_path, monkeypatch):
     assert document.metadata["file_extension"] == ".md"
 
 
+def test_store_does_not_reuse_duplicate_from_another_domain(tmp_path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    monkeypatch.setattr(
+        "app.ingestion.store.get_settings",
+        lambda: SimpleNamespace(upload_dir=upload_dir, max_upload_bytes=100 * 1024 * 1024),
+    )
+    monkeypatch.setattr("app.ingestion.store.put", lambda *args, **kwargs: None)
+    source = tmp_path / "notes.md"
+    source.write_text("# Legal notes\n", encoding="utf-8")
+    existing = {
+        "document_id": "existing-document",
+        "domain_id": "law",
+        "file_path": str(source),
+    }
+    monkeypatch.setattr("app.ingestion.store.documents_with_hash", lambda _digest: [existing])
+
+    document, job = IngestionStore().accept_document("notes.md", source, domain_id="education")
+
+    assert document.domain_id == "education"
+    assert job.domain_id == "education"
+
+
 def test_identifiers_are_compact_and_unique():
     """utils.py supplies identifiers for documents, pages, jobs, and artifacts."""
     first, second = new_id(), new_id()

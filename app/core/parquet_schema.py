@@ -53,18 +53,6 @@ DATASET_SCHEMAS: dict[str, pa.Schema] = {
         "filename": _STRING, "domain_id": _STRING, "source_metadata": _STRING,
         "duplicate_type": _STRING, "created_at": _STRING,
     }),
-    "pages": _schema({
-        **COMMON, "page_id": _STRING, "source_filename": _STRING, "status": _STRING,
-        "domain_metadata": _STRING, "error": _STRING,
-        "language": _STRING, "extracted_text": _STRING, "raw_extracted_text": _STRING,
-        "normalized_text": _STRING, "extraction_source": _STRING, "extraction_method": _STRING,
-        "error_reason": _STRING, "error_category": _STRING, "extraction_confidence": pa.float64(),
-        "page_number": pa.int64(), "section_index": pa.int64(), "sentence_count": pa.int64(),
-        "processing_duration_ms": pa.float64(), "retry_eligible": pa.bool_(),
-        "pii_redacted": pa.bool_(), "quality_score": _STRING, "quality": _STRING,
-        "quality_warnings": _STRING, "tables": _STRING, "provenance": _STRING,
-        "pii_redaction_counts": _STRING,
-    }),
     "tables": _schema({
         "document_id": _STRING, "domain_id": _STRING, "table_id": _STRING,
         "page_number": pa.int64(), "table_index": pa.int64(), "source": _STRING,
@@ -75,6 +63,12 @@ DATASET_SCHEMAS: dict[str, pa.Schema] = {
     "images": _schema({
         "document_id": _STRING, "domain_id": _STRING, "page_number": pa.int64(),
         "image_index": pa.int64(), "file_path": _STRING, "ocr_text": _STRING,
+    }),
+    "crawl_pages": _schema({
+        "document_id": _STRING, "domain_id": _STRING, "url": _STRING,
+        "depth": pa.int64(), "status": _STRING, "http_status": pa.int64(),
+        "text": _STRING, "extracted_characters": pa.int64(),
+        "discovered_urls": pa.int64(), "error": _STRING,
     }),
 }
 
@@ -91,10 +85,45 @@ def json_safe_value(value: Any) -> Any:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 def rows_for_schema(rows: list[dict[str, Any]], schema: pa.Schema) -> list[dict[str, Any]]:
+    """Convert row values to the types required by the fixed Arrow schema.
+
+    Extractors often return numeric PDF cell values as ``int``/``float``
+    objects even when the destination column is textual.  Passing those
+    values unchanged to ``Table.from_pylist`` makes PyArrow reject the whole
+    batch (for example: ``Expected bytes, got a 'int' object``).
+    """
     result = []
     names = set(schema.names)
     for row in rows:
-        result.append({name: json_safe_value(row.get(name)) for name in schema.names if name in names})
+        converted = {}
+        for name in schema.names:
+            if name not in names:
+                continue
+            value = row.get(name)
+            field = schema.field(name)
+            if value is None:
+                converted[name] = None
+            elif pa.types.is_string(field.type):
+                # Keep text as text, while retaining structured values as
+                # JSON rather than Python reprs.
+                converted[name] = value if isinstance(value, str) else json_safe_value(value)
+                if not isinstance(converted[name], str):
+                    converted[name] = str(converted[name])
+            elif pa.types.is_integer(field.type):
+                try:
+                    converted[name] = int(value)
+                except (TypeError, ValueError):
+                    converted[name] = None
+            elif pa.types.is_floating(field.type):
+                try:
+                    converted[name] = float(value)
+                except (TypeError, ValueError):
+                    converted[name] = None
+            elif pa.types.is_boolean(field.type):
+                converted[name] = value if isinstance(value, bool) else bool(value)
+            else:
+                converted[name] = json_safe_value(value)
+        result.append(converted)
     return result
 
 def validate_schema(table: pa.Table, expected: pa.Schema) -> None:

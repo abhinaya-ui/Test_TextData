@@ -16,7 +16,6 @@ from app.ingestion.text_pipeline import process_text, validate_and_normalize
 from app.ingestion.pii import redact_pii
 from app.ingestion.quality import score_text
 from app.ingestion.provenance import PROCESSING_VERSION
-from app.core.parquet_store import store
 from app.core.metrics import metrics
 from app.workers.errors import classify_exception, safe_error_message
 from app.workers.job_control import update_checkpoint, update_stage
@@ -164,16 +163,12 @@ async def process_document(job_id: str):
                             domain_id=document.get("domain_id"), file_format=document.get("source_type"))
             if any("garbled" in warning or "replacement" in warning for warning in page["quality_warnings"]):
                 metrics.increment("garbled_text_rejections", domain_id=document.get("domain_id"))
-            # Persist raw/cleaned extraction before NLP so a segmentation
-            # failure cannot make the source page disappear from the audit trail.
-            store.append("pages", [page], name=page_id)
             if normalization_error is not None:
                 page["quality_warnings"] = [*page["quality_warnings"], str(normalization_error)]
                 page.update(status="failed", error_reason=safe_error_message(normalization_error),
                             error_category=classify_exception(normalization_error).kind,
                             retry_eligible=True,
                             processing_duration_ms=round((time.perf_counter() - section_started) * 1000, 2))
-                store.append("pages", [page], name=page_id)
                 update_stage(job_id, "normalization", "failed",
                              error=safe_error_message(normalization_error),
                              error_code=classify_exception(normalization_error).code)
@@ -190,7 +185,6 @@ async def process_document(job_id: str):
                 page["error_category"] = "page_extraction"
                 page["retry_eligible"] = True
                 page["processing_duration_ms"] = round((time.perf_counter() - section_started) * 1000, 2)
-                store.append("pages", [page], name=page_id)
                 failed_section_ids.add(section.section_index)
                 page_errors.append({"page_id": page_id, "reason": page["error_reason"],
                                     "category": page["error_category"]})
@@ -201,7 +195,6 @@ async def process_document(job_id: str):
                 page["error_category"] = "empty_content" if page["status"] == "skipped" else "invalid_text"
                 page["retry_eligible"] = page["status"] == "failed"
                 page["processing_duration_ms"] = round((time.perf_counter() - section_started) * 1000, 2)
-                store.append("pages", [page], name=page_id)
                 target = skipped_section_ids if page["status"] == "skipped" else failed_section_ids
                 target.add(section.section_index)
                 if page["status"] == "failed":
@@ -212,7 +205,8 @@ async def process_document(job_id: str):
                 update_stage(job_id, "segmentation", "running")
                 with metrics.timed("stage.segmentation_seconds", domain_id=document.get("domain_id")):
                     sentences = process_text(
-                        normalized, document_id, domain_config.default_language,
+                        normalized, document_id,
+                        (document.get("metadata") or {}).get("language") or domain_config.default_language,
                         domain_id=document["domain_id"], source_filename=document["filename"],
                         page_number=page_number, section_index=section.section_index,
                         page_id=page_id, processing_job_id=job_id,
@@ -225,7 +219,6 @@ async def process_document(job_id: str):
             except Exception as exc:
                 page["status"] = "text_processing_failed"
                 page["quality_warnings"] = [*page["quality_warnings"], str(exc)]
-                store.append("pages", [page], name=page_id)
                 update_stage(job_id, "segmentation", "failed",
                              error=safe_error_message(exc), error_code=classify_exception(exc).code)
                 failed_section_ids.add(section.section_index)
@@ -235,7 +228,6 @@ async def process_document(job_id: str):
                 page["processing_duration_ms"] = round((time.perf_counter() - section_started) * 1000, 2)
                 page_errors.append({"page_id": page_id, "reason": page["error_reason"],
                                     "category": page["error_category"]})
-                store.append("pages", [page], name=page_id)
                 continue
             update_stage(job_id, "segmentation", "completed")
             if section.extraction_errors:
@@ -277,9 +269,6 @@ async def process_document(job_id: str):
                 if not sentence.get("language"):
                     metrics.increment("unknown_language", domain_id=document.get("domain_id"))
             pending_section_ids.append(section.section_index)
-            # The fixed name makes retries replace their own page record rather
-            # than duplicate it.
-            store.append("pages", [page], name=page_id)
             if pending_sentence_count >= max(1, get_settings().persistence_batch_size):
                 await flush_sentence_batches()
         await flush_sentence_batches()

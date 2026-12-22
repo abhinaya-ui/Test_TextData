@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     artifact_dir: Path = Path("./data/artifacts")
     parquet_dir: Path = Path("./data/parquet")
     # Zero means unlimited. Uploads are streamed in chunks for large-corpus ingestion.
-    max_upload_bytes: int = 50 * 1024 * 1024
+    max_upload_bytes: int = 0
     log_level: str = "INFO"
     structured_logging: bool = True
     max_page_workers: int = 4
@@ -128,8 +128,6 @@ class Settings(BaseSettings):
         self.upload_dir = resolve_config_path(self.upload_dir)
         self.artifact_dir = resolve_config_path(self.artifact_dir)
         self.parquet_dir = resolve_config_path(self.parquet_dir)
-        if self.max_upload_bytes <= 0 and self.app_env.lower() == "production":
-            raise ValueError("MAX_UPLOAD_BYTES must be positive in production")
         if self.rate_limit_requests < 1 or self.rate_limit_window_seconds < 1:
             raise ValueError("Rate-limit settings must be positive")
         return self

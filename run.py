@@ -107,12 +107,17 @@ def start_queue_services():
         else:
             raise RuntimeError(f"Redis did not become ready at {settings.redis_url}.")
 
-    worker_count = settings.min_worker_count
+    from app.core.state import count_jobs
+    queued_files = count_jobs({"queued", "processing"})
+    # Start enough slots for the files already accepted. Celery will shrink
+    # idle pools and grow them again as the queue receives more files.
+    worker_count = (max(1, min(settings.celery_worker_concurrency, queued_files))
+                    if queued_files else max(1, settings.min_worker_count))
     # Celery's native autoscaler runs inside the worker process, so scaling
     # still works when the worker is started independently of this launcher.
     # Celery's native autoscaler is the only supported worker scaling mechanism.
     from app.workers.autoscaler import resource_worker_limit
-    worker_limit = resource_worker_limit()
+    worker_limit = resource_worker_limit(queued_files)
     celery_command = [
         sys.executable, "-m", "celery", "-A", "app.workers.celery_app:celery_app",
         "worker", "--loglevel=INFO",

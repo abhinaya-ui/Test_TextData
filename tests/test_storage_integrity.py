@@ -36,6 +36,27 @@ def test_append_unique_uses_stable_key_index(tmp_path: Path):
     assert len(parquet.rows("sentences", domain_id="d")) == 1
 
 
+def test_table_append_coerces_numeric_values_in_string_columns(tmp_path: Path):
+    parquet = ParquetStore(tmp_path)
+    parquet.append("tables", [{
+        "domain_id": "d",
+        "document_id": "doc",
+        "table_id": 123,
+        "source": "pymupdf",
+        "rows": [["Year", 2026]],
+        "raw_text": 2026,
+        "columns": 2,
+        "page_number": 1,
+        "table_index": 1,
+        "continuation": False,
+    }], name="doc")
+
+    row = parquet.rows("tables", domain_id="d")[0]
+    assert row["table_id"] == "123"
+    assert row["raw_text"] == "2026"
+    assert row["rows"] == '[["Year", 2026]]'
+
+
 def test_compaction_rewrites_parts_atomically(tmp_path: Path):
     parquet = ParquetStore(tmp_path)
     for index in range(3):

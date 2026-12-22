@@ -1,9 +1,14 @@
 from celery import Celery
 
 from app.core.config import get_settings
+from app.core.domains import refresh_domains
 
 
 settings = get_settings()
+# Ensure worker processes see custom domains persisted by the API before any
+# task is accepted. get_domain_config also refreshes lazily for long-lived
+# workers when the registry changes after startup.
+refresh_domains()
 celery_app = Celery(
     "pdf_ingestion",
     broker=settings.redis_url,

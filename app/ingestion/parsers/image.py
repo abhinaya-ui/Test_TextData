@@ -5,7 +5,7 @@ class ImageParser:
     source_type = 'image'
     def parse(self, path, mime_type=None, *, document_id=None, source_filename=None):
         from PIL import Image
-        from app.ingestion.ocr import extract_text_from_image
+        from app.ingestion.ocr import extract_text
         image = Image.open(path)
         with open(path, 'rb') as stream:
             text, confidence = extract_text(stream.read(), engine='auto')

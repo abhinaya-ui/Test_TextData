@@ -82,6 +82,13 @@ def get_images(document_id: str):
     return store.filter("images", document_id=document_id)
 
 
+@router.get("/documents/{document_id}/crawl-pages")
+def get_crawl_pages(document_id: str):
+    """Return durable URL discovery/fetch records for website crawl jobs."""
+    _require_document(document_id)
+    return store.filter("crawl_pages", document_id=document_id)
+
+
 @router.get("/documents/{document_id}/metadata")
 def get_metadata(document_id: str):
     return _require_document(document_id).get("metadata", {})
@@ -92,10 +99,18 @@ def _require_document(document_id: str) -> dict:
     if not row:
         raise HTTPException(404, "Document not found")
     job = job_for_document(document_id) or {}
-    return {**row, "job_id": job.get("job_id"), "job_status": job.get("status")}
+    return {
+        **row, "job_id": job.get("job_id"), "job_status": job.get("status"),
+        "job_stage": job.get("stage"), "job_stages": job.get("stages", {}),
+        "crawl_progress": (job.get("checkpoint") or {}).get("crawl", {}),
+    }
 
 
 def _document(row: dict) -> dict:
     row = row or {}
     job = job_for_document(row.get("document_id", "")) or {}
-    return {**row, "job_id": job.get("job_id"), "job_status": job.get("status")}
+    return {
+        **row, "job_id": job.get("job_id"), "job_status": job.get("status"),
+        "job_stage": job.get("stage"), "job_stages": job.get("stages", {}),
+        "crawl_progress": (job.get("checkpoint") or {}).get("crawl", {}),
+    }

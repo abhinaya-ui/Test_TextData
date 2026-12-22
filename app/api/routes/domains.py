@@ -1,7 +1,13 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.core.domains import DOMAIN_CONFIGS, create_domain, get_domain_config, require_supported_domain
+from app.core.domains import (
+    DOMAIN_CONFIGS,
+    create_domain,
+    get_domain_config,
+    refresh_domains,
+    require_supported_domain,
+)
 
 router = APIRouter(tags=["domains"])
 
@@ -14,6 +20,7 @@ class DomainCreateRequest(BaseModel):
 
 @router.get("/domains")
 def list_domains():
+    refresh_domains()
     return [configuration.metadata() | {"name": configuration.name, "is_active": configuration.is_active}
             for configuration in DOMAIN_CONFIGS.values()]
 

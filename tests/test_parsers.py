@@ -11,6 +11,7 @@ from app.ingestion.parsers.html import HtmlParser
 from app.ingestion.parsers.pdf import PdfParser
 from app.ingestion.parsers.text import TextParser
 from app.ingestion.parsers.xml import XmlParser
+from app.ingestion.parsers.image import ImageParser
 
 
 def first_section(parsed):
@@ -104,6 +105,27 @@ def test_doc_parser_uses_conversion_adapter(monkeypatch, tmp_path: Path):
 def test_registry_rejects_unsupported_format():
     with pytest.raises(ValueError, match="No parser registered"):
         ParserRegistry([]).get("unknown")
+
+
+def test_image_parser_uses_current_ocr_api(monkeypatch, tmp_path: Path):
+    from PIL import Image
+
+    path = tmp_path / "sample.png"
+    Image.new("RGB", (80, 40), "white").save(path)
+    calls = {}
+
+    def fake_extract_text(image_bytes, **kwargs):
+        calls["image_bytes"] = image_bytes
+        calls["kwargs"] = kwargs
+        return "Recognized image text", 0.91
+
+    monkeypatch.setattr("app.ingestion.ocr.extract_text", fake_extract_text)
+    section = first_section(ImageParser().parse(path, document_id="doc-1"))
+
+    assert section.extracted_text == "Recognized image text"
+    assert section.metadata["ocr_confidence"] == 0.91
+    assert calls["kwargs"] == {"engine": "auto"}
+    assert calls["image_bytes"]
 
 
 def test_format_detection_is_case_insensitive():

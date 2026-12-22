@@ -102,8 +102,20 @@ def detect_language_info(text: str, hint: str | None = None) -> LanguageDetectio
     share = script_count / max(1, total)
     words = {token.casefold() for token in re.findall(r"[^\s.,;:!?।॥]+", sample, flags=re.UNICODE)}
     candidates = [profile for profile in LANGUAGE_PROFILES.values() if profile.script == script]
-    scored = sorted(((sum(keyword in sample for keyword in profile.keywords), profile) for profile in candidates),
+    if script == "bengali" and len(candidates) > 1:
+        # Assamese is the only language here that uses the letters ৰ (U+09F0) and ৱ (U+09F1).
+        distinctive = {"\u0985\u09b8\u09ae\u09c0\u09af\u09bc\u09be", "\u0986\u09f0\u09c1", "\u098f\u099f\u09be"}
+        wants = "as" if (any(char in sample for char in "\u09f0\u09f1") or words & distinctive) else "bn"
+        candidates = [profile for profile in candidates if profile.code == wants] or candidates
+    # Whole-word matching: substring matching made e.g. Hindi "का" match inside Marathi "पत्रकार".
+    scored = sorted(((sum(keyword in words for keyword in profile.keywords), profile) for profile in candidates),
                     key=lambda item: item[0], reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        # Tie (including 0 matches): trust the caller's language hint when it is one of the tied candidates.
+        tied = [item for item in scored if item[0] == scored[0][0]]
+        hinted = [item for item in tied if item[1].code == hint]
+        if hinted:
+            scored = hinted + [item for item in scored if item not in hinted]
     if candidates and share >= 0.45:
         score, profile = scored[0]
         if score:

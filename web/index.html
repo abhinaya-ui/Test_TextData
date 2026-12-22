@@ -44,6 +44,10 @@
         <button id="upload-button" type="submit">Upload and process files</button>
       </form>
       <p id="message" class="message" role="status"></p>
+      <details id="upload-response-panel" class="response-panel hidden">
+        <summary id="upload-response-title">Latest upload response</summary>
+        <pre id="upload-response-body"></pre>
+      </details>
     </section>
 
     <section class="card source-card">
@@ -52,6 +56,9 @@
       <form id="url-form" class="source-form">
         <input id="source-url" class="text-input" type="url" placeholder="https://example.com/article" required>
         <input id="source-document-id" class="text-input" type="text" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" placeholder="Optional document ID">
+        <label class="crawl-toggle"><input id="source-crawl" type="checkbox"> Crawl linked pages</label>
+        <input id="source-depth" class="text-input source-small-input" type="number" min="0" max="2" value="3" title="Crawl depth">
+        <input id="source-max-pages" class="text-input source-small-input" type="number" min="1" max="500" value="100" title="Maximum pages">
         <button id="url-button" type="submit">Extract URL</button>
       </form>
       <div class="source-divider"><span>Wikipedia crawler</span></div>
@@ -63,6 +70,17 @@
         <button id="wiki-button" type="submit">Crawl Wikipedia</button>
       </form>
       <p id="source-message" class="message" role="status"></p>
+    </section>
+
+    <section class="card lookup-card">
+      <div class="section-heading"><div><p class="eyebrow">LOOK UP ANY INGESTION</p><h2>Check an existing document or job</h2></div></div>
+      <p class="muted">Enter either ID at any time, including IDs from an earlier upload or server restart.</p>
+      <form id="status-lookup-form" class="source-form">
+        <input id="lookup-document-id" class="text-input" type="text" placeholder="Document ID">
+        <input id="lookup-job-id" class="text-input" type="text" placeholder="Job ID">
+        <button type="submit">Check status</button>
+      </form>
+      <p id="lookup-message" class="message" role="status"></p>
     </section>
 
     <section id="batch-panel" class="card hidden">
@@ -79,6 +97,10 @@
         <button id="export-domain" class="secondary-button" type="button">Export domain to Parquet</button>
       </div>
       <p id="batch-message" class="message" role="status"></p>
+      <details id="batch-response-panel" class="response-panel hidden">
+        <summary>Latest batch response</summary>
+        <pre id="batch-response-body"></pre>
+      </details>
     </section>
 
     <section id="job-panel" class="card hidden">
@@ -93,6 +115,10 @@
       <div class="progress-track"><div id="progress-bar"></div></div>
       <div id="document-quality" class="quality-summary"></div>
       <p id="job-error" class="error"></p>
+      <details id="job-response-panel" class="response-panel hidden">
+        <summary>Latest document response</summary>
+        <pre id="job-response-body"></pre>
+      </details>
     </section>
 
     <section id="results" class="hidden">

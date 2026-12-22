@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import shutil
 import re
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
 from app.core.config import get_settings
 from app.core.domains import DEFAULT_DOMAIN_ID, domain_metadata, get_domain_config, require_supported_domain
-from app.core.state import client, documents_with_hash, get, job_for_document, now, put
+from app.core.state import documents_with_hash, get, job_for_document, now, put
 from app.ingestion.document import inspect_pdf
 from app.ingestion.format_detection import detect_format
 from app.ingestion.validation import validate_file
@@ -64,16 +63,13 @@ class IngestionStore:
         else:
             total_pages = 0
         digest = sha256_file(source_path)
-        connection = client()
-        hash_lock_key = f"pdf-ingestion:lock:document-hash:{digest}"
-        hash_lock_token = new_id()
-        deadline = time.monotonic() + 10
-        while not connection.set(hash_lock_key, hash_lock_token, nx=True, ex=30):
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Timed out waiting for concurrent duplicate check")
-            time.sleep(0.05)
         duplicate = None
         for candidate in documents_with_hash(digest):
+            # A file may legitimately be ingested into multiple domains. Do
+            # not return a document/job from another domain, or the response
+            # will silently report the wrong domain_id requested by the user.
+            if candidate.get("domain_id", DEFAULT_DOMAIN_ID) != domain_id:
+                continue
             # Redis metadata can outlive a manually deleted upload file. Do
             # not reject a new upload as a duplicate when the original source
             # file is no longer present.
@@ -92,8 +88,6 @@ class IngestionStore:
                 "created_at": now(),
             }])
             source_path.unlink(missing_ok=True)
-            if connection.get(hash_lock_key) == hash_lock_token:
-                connection.delete(hash_lock_key)
             job = job_for_document(duplicate["document_id"])
             return SimpleNamespace(**duplicate), SimpleNamespace(**job) if job else None
 
@@ -104,15 +98,7 @@ class IngestionStore:
                     "document_id must be 1-128 characters and contain only letters, "
                     "numbers, '.', '_' or '-'."
                 )
-            reservation = f"pdf-ingestion:lock:document-id:{document_id}"
-            if not connection.set(reservation, hash_lock_token, nx=True, ex=30):
-                if connection.get(hash_lock_key) == hash_lock_token:
-                    connection.delete(hash_lock_key)
-                raise ValueError(f"Document ID '{document_id}' already exists")
             if get("document", document_id):
-                connection.delete(reservation)
-                if connection.get(hash_lock_key) == hash_lock_token:
-                    connection.delete(hash_lock_key)
                 raise ValueError(f"Document ID '{document_id}' already exists")
         else:
             document_id = new_id()
@@ -151,13 +137,61 @@ class IngestionStore:
         }
         put("document", document_id, document)
         put("job", job_id, job)
-        if document_id is not None and "reservation" in locals():
-            connection.delete(reservation)
-        if connection.get(hash_lock_key) == hash_lock_token:
-            connection.delete(hash_lock_key)
         return SimpleNamespace(**document), SimpleNamespace(**job)
 
     accept_pdf = accept_document
+
+    def accept_website_crawl(
+        self,
+        seed_url: str,
+        *,
+        domain_id=DEFAULT_DOMAIN_ID,
+        document_id: str | None = None,
+        crawl_options: dict | None = None,
+    ):
+        """Create durable Redis state for a crawl handled by Celery."""
+        domain_id = require_supported_domain(domain_id)
+        domain_config = get_domain_config(domain_id)
+        if document_id is not None:
+            document_id = document_id.strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", document_id):
+                raise ValueError(
+                    "document_id must be 1-128 characters and contain only letters, "
+                    "numbers, '.', '_' or '-'."
+                )
+            if get("document", document_id):
+                raise ValueError(f"Document ID '{document_id}' already exists")
+        else:
+            document_id = new_id()
+        job_id = new_id()
+        created_at = now()
+        metadata = {
+            "source_kind": "website_crawl", "source_url": seed_url,
+            **(crawl_options or {}),
+        }
+        document = {
+            "document_id": document_id, "batch_id": None, "domain_id": domain_id,
+            "filename": "website-crawl.txt", "original_filename": "website-crawl.txt",
+            "sha256": None, "file_path": "", "source_type": "txt", "mime_type": "text/plain",
+            "file_size": 0, "total_pages": 0, "completed_pages": 0, "failed_pages": 0,
+            "status": "queued", "domain_metadata": domain_metadata(domain_id),
+            "metadata": metadata,
+            "provenance": build_provenance(
+                filename="website-crawl.txt", document_id=document_id, sha256="",
+                domain_id=domain_id, source_metadata=metadata,
+            ),
+            "created_at": created_at,
+        }
+        job = {
+            "job_id": job_id, "document_id": document_id, "batch_id": None,
+            "domain_id": domain_id, "status": "queued", "stage": "queued",
+            "stage_status": "pending", "attempts": 0, "created_at": created_at,
+            "error": None, "task_type": "website_crawl",
+            "crawl": {"seed_url": seed_url, **(crawl_options or {})},
+        }
+        put("document", document_id, document)
+        put("job", job_id, job)
+        return SimpleNamespace(**document), SimpleNamespace(**job)
 
 
 def _move_without_overwrite(source: Path, destination: Path) -> None:

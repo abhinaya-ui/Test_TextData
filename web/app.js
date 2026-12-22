@@ -3,6 +3,15 @@ const state = { batchId: null, batchDomain: null, documents: [], activeDocumentI
 let batchTimer = null;
 let documentTimer = null;
 
+function renderJsonResponse(panelId, bodyId, title, data) {
+  const panel = $(panelId);
+  const body = $(bodyId);
+  if (!panel || !body) return;
+  panel.querySelector("summary").textContent = title;
+  body.textContent = JSON.stringify(data, null, 2);
+  panel.classList.remove("hidden");
+}
+ 
 async function resolveSelectedDomain() {
   const selected = $("domain-select")?.value || "";
   if (selected !== "__other__") return selected;
@@ -12,9 +21,10 @@ async function resolveSelectedDomain() {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ domain_id: customDomain }),
   });
+  renderJsonResponse("upload-response-panel", "upload-response-body", "Domain creation response", created);
   return created.domain_id;
 }
-
+ 
 async function requestJson(url, options = {}, retries = 2) {
   const timeoutMs = options.timeoutMs ?? 15000;
   const fetchOptions = { ...options };
@@ -40,17 +50,17 @@ async function requestJson(url, options = {}, retries = 2) {
   }
   throw lastError || new Error("Request failed");
 }
-
+ 
 $("pdf-file").addEventListener("change", (event) => {
   const files = [...event.target.files];
   $("file-name").textContent = files.length ? `${files.length} file${files.length === 1 ? "" : "s"}: ${files.map((file) => file.name).join(", ")}` : "or drop one or more files here";
 });
-
+ 
 $("domain-select").addEventListener("change", (event) => {
   $("custom-domain-fields").classList.toggle("hidden", event.target.value !== "__other__");
   $("custom-domain").required = event.target.value === "__other__";
 });
-
+ 
 $("upload-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const files = [...($("pdf-file")?.files || [])];
@@ -68,6 +78,7 @@ $("upload-form").addEventListener("submit", async (event) => {
   $("upload-button").disabled = true; showMessage("message", "Uploading batch…");
   try {
     const data = await requestJson("/api/v1/ingestion/batches", { method: "POST", body: form, timeoutMs: 0 }, 0);
+    renderJsonResponse("upload-response-panel", "upload-response-body", "Upload response", data);
     state.batchId = data.batch_id; state.batchDomain = data.domain; state.documents = data.documents || []; state.activeDocumentId = state.documents[0]?.document_id || null;
     renderBatch(data);
     const rejectionText = (data.rejected || []).map((item) => `${item.filename}: ${item.error}`).join(" | ");
@@ -77,12 +88,13 @@ $("upload-form").addEventListener("submit", async (event) => {
   } catch (error) { showMessage("message", error.message, true); }
   finally { $("upload-button").disabled = false; }
 });
-
+ 
 async function submitRemoteSource(url, options, button) {
   button.disabled = true;
   showMessage("source-message", "Fetching and processing source…");
   try {
     const data = await requestJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options), timeoutMs: 120000 }, 0);
+    renderJsonResponse("upload-response-panel", "upload-response-body", "URL response", data);
     const document = data.document || data;
     state.batchDomain = document.domain_id;
     state.activeDocumentId = document.document_id;
@@ -92,19 +104,30 @@ async function submitRemoteSource(url, options, button) {
   } catch (error) { showMessage("source-message", error.message, true); }
   finally { button.disabled = false; }
 }
-
+ 
 $("url-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const domain = await resolveSelectedDomain();
     if (!domain) return showMessage("source-message", "Select a domain first.", true);
-    await submitRemoteSource("/api/v1/sources/url", {
-      url: $("source-url").value.trim(), domain_id: domain,
-      document_id: $("source-document-id").value.trim() || undefined,
-    }, $("url-button"));
+    const url = $("source-url").value.trim();
+    const documentId = $("source-document-id").value.trim() || undefined;
+    if ($("source-crawl").checked) {
+      // Crawl the page AND the same-site pages it links to (background job).
+      await submitRemoteSource("/api/v1/sources/website", {
+        url, domain_id: domain, document_id: documentId,
+        max_depth: Number($("source-depth").value || 3),
+        max_pages: Number($("source-max-pages").value || 100),
+      }, $("url-button"));
+    } else {
+      // Single page only.
+      await submitRemoteSource("/api/v1/sources/url", {
+        url, domain_id: domain, document_id: documentId,
+      }, $("url-button"));
+    }
   } catch (error) { showMessage("source-message", error.message, true); }
 });
-
+ 
 $("wiki-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
@@ -116,7 +139,7 @@ $("wiki-form").addEventListener("submit", async (event) => {
     }, $("wiki-button"));
   } catch (error) { showMessage("source-message", error.message, true); }
 });
-
+ 
 async function loadDomains() {
   try {
     const selected = $("domain-select").value;
@@ -127,21 +150,46 @@ async function loadDomains() {
 }
 loadDomains();
 
+$("status-lookup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const documentId = $("lookup-document-id").value.trim();
+  const jobId = $("lookup-job-id").value.trim();
+  if (!documentId && !jobId) return showMessage("lookup-message", "Enter a document ID or job ID.", true);
+  try {
+    if (documentId) {
+      const status = await requestJson(`/api/v1/documents/${encodeURIComponent(documentId)}/status`);
+      renderJsonResponse("job-response-panel", "job-response-body", "Document status response", status);
+      await loadDocument(documentId);
+      showMessage("lookup-message", `Document ${documentId} status loaded.`);
+      return;
+    }
+    const job = await requestJson(`/api/v1/processing/jobs/${encodeURIComponent(jobId)}`);
+    renderJsonResponse("job-response-panel", "job-response-body", "Job status response", job);
+    if (job.document_id) {
+      await loadDocument(job.document_id);
+      showMessage("lookup-message", `Job ${jobId} status loaded.`);
+    } else {
+      showMessage("lookup-message", `Job ${jobId} found.`);
+    }
+  } catch (error) { showMessage("lookup-message", error.message, true); }
+});
+ 
 function renderBatch(data) {
-  $("batch-panel").classList.remove("hidden"); $("batch-id").textContent = data.batch_id; $("batch-domain").textContent = data.domain; $("batch-status-badge").textContent = data.status; renderBatchDocuments();
+  $("batch-panel").classList.remove("hidden"); $("batch-id").textContent = data.batch_id; $("batch-domain").textContent = data.domain; $("batch-status-badge").textContent = data.status; renderJsonResponse("batch-response-panel", "batch-response-body", "Upload batch response", data); renderBatchDocuments();
 }
-
+ 
 function renderBatchDocuments() {
   $("batch-documents").innerHTML = state.documents.length ? state.documents.map((item) => `<button class="batch-document ${item.document_id === state.activeDocumentId ? "selected" : ""}" type="button" data-document-id="${escapeHtml(item.document_id)}"><span><strong>${escapeHtml(item.filename)}</strong><code>${escapeHtml(item.document_id)}</code></span><span class="badge" id="batch-doc-status-${escapeHtml(item.document_id)}">${escapeHtml(item.status || "queued")}</span></button>`).join("") : "<p class='muted'>No accepted documents.</p>";
   document.querySelectorAll(".batch-document").forEach((item) => item.addEventListener("click", () => loadDocument(item.dataset.documentId)));
 }
-
+ 
 function startBatchPolling() { clearInterval(batchTimer); batchTimer = setInterval(refreshBatch, 1500); refreshBatch(); }
-
+ 
 async function refreshBatch() {
   if (!state.batchId) return;
   try {
     const batch = await requestJson(`/api/v1/batches/${encodeURIComponent(state.batchId)}`);
+    renderJsonResponse("batch-response-panel", "batch-response-body", "Batch status response", batch);
     $("batch-status-badge").textContent = batch.status; $("batch-domain").textContent = batch.domain_id;
     const acceptedTotal = batch.accepted_documents ?? batch.total_documents ?? 0;
     $("batch-doc-count").textContent = `${(batch.completed_documents || 0) + (batch.failed_documents || 0)} / ${acceptedTotal}`;
@@ -155,34 +203,36 @@ async function refreshBatch() {
     if (["completed", "completed_with_errors"].includes(batch.status) || batch.failed_documents === batch.total_documents) { clearInterval(batchTimer); if (state.activeDocumentId) await loadResults(); }
   } catch (error) { showMessage("batch-message", `Batch status temporarily unavailable: ${error.message}`, true); }
 }
-
+ 
 $("copy-document-id").addEventListener("click", async () => {
   if (!state.activeDocumentId) return;
   try { await navigator.clipboard.writeText(state.activeDocumentId); $("copy-document-id").textContent = "Copied"; setTimeout(() => { $("copy-document-id").textContent = "Copy ID"; }, 1200); } catch { showMessage("batch-message", "Clipboard access is unavailable.", true); }
 });
-
+ 
 async function loadDocument(value) {
   const requestedId = String(value || "").trim(); if (!requestedId) return showMessage("batch-message", "No document selected.", true);
   try {
     const data = await requestJson(`/api/v1/documents/${encodeURIComponent(requestedId)}`); state.activeDocumentId = data.document_id;
+    renderJsonResponse("job-response-panel", "job-response-body", "Document response", data);
     $("job-panel").classList.remove("hidden"); $("results").classList.add("hidden"); $("document-name").textContent = data.filename; $("document-id").textContent = data.document_id; $("job-id").textContent = data.job_id || "—";
     renderQualitySummary(data.quality_summary);
     clearInterval(documentTimer); documentTimer = setInterval(refreshStatus, 1500); await refreshStatus();
   } catch (error) { showMessage("batch-message", error.message, true); }
 }
-
+ 
 function updateDocumentStatus(data) {
   const total = data.total_pages || 0; $("status-badge").textContent = data.status; $("progress").textContent = `${data.processing_percentage || 0}%`; $("pages").textContent = `${(data.completed_pages || 0) + (data.failed_pages || 0)} / ${total}`; $("latency").textContent = data.latency_ms == null ? "—" : `${data.latency_ms} ms`; $("progress-bar").style.width = `${data.processing_percentage || 0}%`; $("job-error").textContent = data.error || "";
 }
-
+ 
 async function refreshStatus() {
   if (!state.activeDocumentId) return;
   try {
     const data = await requestJson(`/api/v1/documents/${encodeURIComponent(state.activeDocumentId)}/status`); updateDocumentStatus(data); $("job-id").textContent = data.job_id || "—";
+    renderJsonResponse("job-response-panel", "job-response-body", "Document status response", data);
     if (["completed", "partially_completed", "completed_with_errors", "failed"].includes(data.status)) { clearInterval(documentTimer); $("results").classList.remove("hidden"); await loadResults(); }
   } catch (error) { $("job-error").textContent = `Status unavailable: ${error.message}`; }
 }
-
+ 
 async function loadResults(append = false) {
   if (!state.activeDocumentId) return;
   if (!append) { state.chunkOffset = 0; state.chunksLoaded = 0; $("chunks").innerHTML = "<p class='muted'>Loading chunks…</p>"; }
@@ -198,18 +248,19 @@ async function loadResults(append = false) {
   if (!append && results[1].status === "fulfilled") $("tables").innerHTML = renderTables(results[1].value);
   if (!append && results[2].status === "fulfilled") $("images").innerHTML = renderImages(results[2].value);
 }
-
+ 
 function renderTables(items) { return items.length ? items.map((item) => `<article class="table-card"><div class="chunk-meta">page ${item.page_number} · table ${item.table_index}</div><pre>${escapeHtml(item.markdown)}</pre></article>`).join("") : "<p class='muted'>No tables found.</p>"; }
 function renderImages(items) { return items.length ? items.map((item) => `<article class="image-card"><div class="chunk-meta">page ${item.page_number} · image ${item.image_index} · confidence ${item.ocr_confidence ?? "—"}</div><pre>${escapeHtml(item.ocr_text || "No OCR text found.")}</pre>`).join("") : "<p class='muted'>No OCR image records found.</p>"; }
 function renderQualitySummary(summary) { if (!summary) { $("document-quality").innerHTML = ""; return; } $("document-quality").innerHTML = `<strong>Quality & NLP</strong><span>${summary.sentence_count ?? 0} sentences · ${summary.word_count ?? 0} words · ${summary.code_switching_sentence_count ?? 0} code-switched</span><span>${escapeHtml(Object.entries(summary.sentiment_counts || {}).map(([key, value]) => `${key}: ${value}`).join(" · ") || "No sentiment data")}</span>${summary.warnings?.length ? `<span class="quality-warning">${escapeHtml(summary.warnings.join(" "))}</span>` : ""}`; }
-
+ 
 $("export-batch").addEventListener("click", () => requestExport(`/api/v1/batches/${encodeURIComponent(state.batchId)}/export`));
 $("export-domain").addEventListener("click", () => requestExport(`/api/v1/domains/${encodeURIComponent(state.batchDomain)}/export`));
 async function requestExport(url) { if (!state.batchId) return showMessage("batch-message", "Upload a batch first.", true); try { const data = await requestJson(url, { method: "POST" }); showMessage("batch-message", `Export queued${data.export_id ? `: ${data.export_id}` : "."}`); } catch (error) { showMessage("batch-message", error.message, true); } }
-
+ 
 $("search-button").addEventListener("click", runSearch);
 $("search-input").addEventListener("keydown", (event) => { if (event.key === "Enter") runSearch(); });
 async function runSearch() { const query = $("search-input")?.value.trim() || ""; if (!query) return showMessage("search-message", "Enter a search query.", true); try { const rows = await requestJson(`/api/v1/search?query=${encodeURIComponent(query)}&limit=20`); $("search-results").innerHTML = rows.length ? rows.map((row) => `<article class="chunk"><div class="chunk-meta">score ${row.score} · document ${escapeHtml(row.document_id)} · page ${row.page_number}</div>${escapeHtml(row.content)}</article>`).join("") : "<p class='muted'>No semantic matches found.</p>"; showMessage("search-message", `${rows.length} result(s).`); } catch (error) { showMessage("search-message", error.message, true); } }
-
+ 
 function showMessage(id, message, error = false) { const element = $(id); if (!element) return; element.textContent = message; element.classList.toggle("error", error); }
 function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, (char) => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", "'":"&#39;", "\"":"&quot;"}[char])); }
+ 

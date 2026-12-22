@@ -38,7 +38,7 @@ FastAPI HTTP API
               +--> parse document section by section
               +--> normalize, validate, redact, score, and segment text
               +--> deduplicate sentence records
-              +--> write pages and sentences to Parquet
+              +--> write sentences and durable artifacts to Parquet
               +--> update Redis progress and final status
 ```
 
@@ -201,13 +201,13 @@ functions include:
 - `export_domain_task(domain_id)` exports a domain;
 - `recover_stale_jobs_task()` resubmits stale jobs.
 
-`process_document_task()` first calls `claim_job()` so only one worker owns a
-job. It runs the async `process_document()` function, updates the batch status,
+`process_document_task()` first calls `claim_job()` to transition a queued job
+with a Redis compare-and-set. It runs the async `process_document()` function, updates the batch status,
 classifies failures, and retries transient failures with exponential backoff.
 
 [`app/workers/job_control.py`](app/workers/job_control.py) manages:
 
-- job locks through `claim_job()`, `_renew_lock()`, and `_release_lock()`;
+- queue claims and heartbeat-based stale-job recovery;
 - worker heartbeats through `heartbeat()`;
 - stage progress through `update_stage()`;
 - resumability through `update_checkpoint()`;
@@ -584,7 +584,7 @@ schema-row conversion, and `validate_schema()`.
 - `compact()` combines small parts;
 - `integrity_report()` checks storage integrity;
 - `cleanup_temporary_files()` removes abandoned temporary files;
-- directory locks and atomic temporary writes protect concurrent workers.
+- atomic temporary writes keep individual Parquet parts readable while workers write.
 
 [`app/ingestion/export.py`](app/ingestion/export.py) contains:
 

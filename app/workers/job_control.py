@@ -11,38 +11,25 @@ from app.workers.errors import FailureInfo, classify_exception, safe_error_messa
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 PROCESSING_STAGES = (
-    "ingestion", "extraction", "normalization", "segmentation",
+    "crawl", "ingestion", "extraction", "normalization", "segmentation",
     "deduplication", "persistence", "artifacts",
 )
 STAGE_STATUSES = {"pending", "running", "completed", "failed", "skipped", "retry_wait"}
 
 
-def _lock(job_id: str) -> str:
-    return f"pdf-ingestion:lock:{job_id}"
-
-def _renew_lock(job_id: str, seconds: int) -> None:
-    client().eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end",
-        1, _lock(job_id), WORKER_ID, seconds,
-    )
-
-def _release_lock(job_id: str) -> None:
-    client().eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-        1, _lock(job_id), WORKER_ID,
-    )
-
-
 def claim_job(job_id: str) -> bool:
-    """Claim a queued job, or a processing job whose worker stopped heartbeating."""
+    """Claim a queued job using the Redis state transition only.
+
+    Celery's late acknowledgement and the CAS transition are sufficient here;
+    the separate per-job Redis lock used to prevent duplicate work could leave
+    queued files waiting behind an expired lock.
+    """
     job = get("job", job_id)
-    if not job or job.get("status") not in {"queued", "processing"}:
+    if not job or job.get("status") != "queued":
         return False
     settings = get_settings()
     retry_not_before = float(job.get("retry_not_before", 0) or 0)
     if retry_not_before > time.time():
-        return False
-    if not client().set(_lock(job_id), WORKER_ID, nx=True, ex=settings.worker_stale_seconds):
         return False
     job = get("job", job_id) or {}
     attempts = int(job.get("attempts", 0))
@@ -55,24 +42,18 @@ def claim_job(job_id: str) -> bool:
                 "Stored source file is missing",
                 failure=FailureInfo("permanent", "source_file_missing", "Stored source file is missing", False),
             )
-            _release_lock(job_id)
             return False
-    if job.get("status") not in {"queued", "processing"} or attempts >= settings.job_max_attempts:
-        if job.get("status") == "processing":
-            finish_failed_job(job_id, "Worker stopped repeatedly while processing")
-        _release_lock(job_id)
+    if job.get("status") != "queued" or attempts >= settings.job_max_attempts:
         return False
     stages = dict(job.get("stages") or {})
     for stage_name in PROCESSING_STAGES:
         stages.setdefault(stage_name, {"status": "pending", "attempts": 0})
-    claimed = transition("job", job_id, expected_statuses={"queued", "processing"},
+    claimed = transition("job", job_id, expected_statuses={"queued"},
                          status="processing", stage="starting", stage_status="running",
                          attempts=attempts + 1, worker_id=WORKER_ID, started_at=now(),
                          heartbeat_at=now(), error=None, error_code=None, error_kind=None,
                          last_error=job.get("error"), last_error_code=job.get("error_code"),
                          last_error_kind=job.get("error_kind"), retry_not_before=0, stages=stages)
-    if not claimed:
-        _release_lock(job_id)
     return claimed is not None
 
 
@@ -159,7 +140,7 @@ def recover_stale_jobs() -> list[str]:
             heartbeat_time = __import__("datetime").datetime.fromisoformat(job.get("heartbeat_at", "")).timestamp()
         except (TypeError, ValueError, AttributeError):
             heartbeat_time = 0
-        if heartbeat_time > cutoff or client().exists(_lock(job_id)):
+        if heartbeat_time > cutoff:
             continue
         marker = f"pdf-ingestion:recovery:{job_id}"
         if not client().set(marker, WORKER_ID, nx=True, ex=settings.worker_stale_seconds):
@@ -172,12 +153,7 @@ def recover_stale_jobs() -> list[str]:
             finish_failed_job(job_id, "Worker heartbeat expired", stage=current.get("stage"),
                               failure=FailureInfo("permanent", "worker_lost_max_attempts", "Worker heartbeat expired", False))
             client().delete(marker); continue
-        if client().exists(_lock(job_id)):
-            client().delete(marker); continue
-        # Keep the state as processing until Celery accepts the recovery task.
-        # If dispatch fails, the next beat cycle will retry instead of leaving
-        # an un-dispatchable queued record behind.
-        update("job", job_id, stage="recovery", stage_status="retry_wait",
+        update("job", job_id, status="queued", stage="recovery", stage_status="retry_wait",
                error="Worker heartbeat expired; recovery dispatch pending",
                error_code="worker_stale", recovery_requested_at=now())
         recovered.append(job_id)
@@ -186,7 +162,7 @@ def recover_stale_jobs() -> list[str]:
 
 
 async def run_with_heartbeat(job_id: str, coroutine):
-    """Keep the job lock alive while the job runs, then release it."""
+    """Keep worker liveness state current while the job runs."""
     settings = get_settings()
     stop = threading.Event()
 
@@ -194,7 +170,6 @@ async def run_with_heartbeat(job_id: str, coroutine):
         while not stop.wait(settings.worker_heartbeat_seconds):
             try:
                 heartbeat(job_id)
-                _renew_lock(job_id, settings.worker_stale_seconds)
             except Exception:
                 pass
 
@@ -206,4 +181,3 @@ async def run_with_heartbeat(job_id: str, coroutine):
     finally:
         stop.set()
         thread.join(timeout=2)
-        _release_lock(job_id)
