@@ -26,6 +26,25 @@ class TextParser:
             # single odd character on any page rejected every sentence of the
             # whole crawl. One section per page isolates bad pages.
             blocks = [block.strip() for block in _CRAWL_BLOCK.split(text) if block.strip()]
+            # Older crawl files may not contain source markers. They remain
+            # readable by splitting them into bounded sections; new crawls
+            # include exact page markers from the worker above.
+            if len(blocks) == 1 and not blocks[0].startswith("Source: http"):
+                legacy = blocks[0]
+                chunk_limit = 1_000_000
+                chunks: list[str] = []
+                current: list[str] = []
+                current_size = 0
+                for line in legacy.splitlines():
+                    line_size = len(line) + 1
+                    if current and current_size + line_size > chunk_limit:
+                        chunks.append("\n".join(current))
+                        current, current_size = [], 0
+                    current.append(line)
+                    current_size += line_size
+                if current:
+                    chunks.append("\n".join(current))
+                blocks = chunks or [legacy]
             sections = (
                 ExtractedSection(document_id, name, "txt", index, block,
                                  metadata={**metadata, "crawl_source_url": block.split("\n", 1)[0][8:].strip()},

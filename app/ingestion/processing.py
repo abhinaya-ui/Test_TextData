@@ -7,12 +7,15 @@ import logging
 import time
 
 from app.core.config import get_settings, resolve_storage_path
+from app.core.object_storage import materialize_source, is_remote_uri
 from app.core.domains import get_domain_config
 from app.core.state import append_error, get, now, update
 from app.ingestion.assets import extract_assets
+from app.ingestion.visual_assets import persist_structured_tables
 from app.ingestion.extraction import TextExtractionService
-from app.ingestion.persistence import persist_sentence_batches
-from app.ingestion.text_pipeline import process_text, validate_and_normalize
+from app.ingestion.persistence import persist_page, persist_sentence_batches
+from app.ingestion.text_pipeline import process_text
+from app.ingestion.normalization_pipeline import CleaningPolicy, clean_text
 from app.ingestion.pii import redact_pii
 from app.ingestion.quality import score_text
 from app.ingestion.provenance import PROCESSING_VERSION
@@ -37,17 +40,22 @@ async def process_document(job_id: str):
     document_started = time.perf_counter()
     document_success = False
     document_outcome = "failed"
+    source_temp_path = None
     metrics.increment("documents_started", domain_id=document.get("domain_id"))
     update_stage(job_id, "ingestion", "completed")
     update_stage(job_id, "extraction", "running")
     domain_config = get_domain_config(document["domain_id"])
     update("job", job_id, domain_metadata=domain_config.metadata())
     try:
+        if is_remote_uri(document.get("file_path", "")):
+            source_temp_path = await asyncio.to_thread(materialize_source, document["file_path"])
+            document = {**document, "file_path": str(source_temp_path)}
         with metrics.timed("stage.extraction_seconds", domain_id=document.get("domain_id")):
             parsed = await asyncio.to_thread(
                 TextExtractionService(ocr_enabled=bool(get_settings().ocr_enabled)).parse_sections,
                 document_id, resolve_storage_path(document["file_path"]), source_filename=document["filename"],
                 mime_type=document.get("mime_type"),
+                language=(document.get("metadata") or {}).get("language"),
             )
         if parsed.extraction_status == "failed":
             raise RuntimeError("; ".join(parsed.extraction_errors) or "Document extraction failed")
@@ -76,6 +84,7 @@ async def process_document(job_id: str):
         duplicate_sentences = int(document_counts.get("duplicate_sentences", 0) or 0)
         near_duplicate_sentences = int(document_counts.get("near_duplicate_sentences", 0) or 0)
         total_lines = int(document_counts.get("total_lines", 0) or 0)
+        excluded_sentence_count = int(document_counts.get("excluded_sentence_count", 0) or 0)
 
         async def flush_sentence_batches() -> None:
             nonlocal total_sentences, unique_sentences, duplicate_sentences
@@ -111,6 +120,11 @@ async def process_document(job_id: str):
                    completed_pages=len(completed_sections), failed_pages=len(failed_section_ids),
                    failed_page_ids=sorted(failed_section_ids), skipped_page_ids=sorted(skipped_section_ids))
 
+        # Mark the stage before consuming parser iterators. Some parsers
+        # annotate sections lazily, so waiting until inside the loop can leave
+        # a long-running job incorrectly reported as "extraction completed /
+        # normalization pending".
+        update_stage(job_id, "normalization", "running")
         for section in parsed.sections:
             processed_sections += 1
             if section.section_index in completed_sections:
@@ -126,12 +140,32 @@ async def process_document(job_id: str):
             try:
                 update_stage(job_id, "normalization", "running")
                 with metrics.timed("stage.normalization_seconds", domain_id=document.get("domain_id")):
-                    validation, normalized = validate_and_normalize(section.extracted_text)
+                    cleaning = clean_text(
+                        section.extracted_text,
+                        source_format=document.get("source_type"),
+                        extraction_method=section.metadata.get("extraction_method")
+                        or section.metadata.get("extraction_source"),
+                        language_hint=(document.get("metadata") or {}).get("language"),
+                        language_mode=(document.get("metadata") or {}).get("language_mode", "auto"),
+                        policy=CleaningPolicy(
+                            pii_redaction=False,
+                            accepted_threshold=get_settings().quality_accepted_threshold,
+                            warning_threshold=get_settings().quality_warning_threshold,
+                            quarantine_threshold=get_settings().quality_quarantine_threshold,
+                        ),
+                        context=document.setdefault("normalization_context", {}),
+                        source_lineage={"document_id": document_id,
+                                        "page_id": f"{document_id}-section-{section.section_index}",
+                                        "legacy_font_suspected": bool(
+                                            (section.metadata.get("legacy_font") or {}).get("suspected"))},
+                    )
+                    validation, normalized = cleaning.validation, cleaning.normalized_text
             except Exception as exc:
                 normalization_error = exc
                 validation, normalized = None, ""
             page = {
                 "page_id": page_id, "document_id": document_id,
+                "batch_id": document.get("batch_id"),
                 "processing_job_id": job_id,
                 "domain_id": document["domain_id"],
                 "domain_metadata": domain_config.metadata(),
@@ -151,7 +185,20 @@ async def process_document(job_id: str):
                 "normalized_text": normalized, "sentence_count": 0,
                 "processing_version": PROCESSING_VERSION,
                 "provenance": document.get("provenance", {}),
+                "normalization_version": "text-cleaning-v1",
+                "transformations_applied": cleaning.audit().get("transformations_applied", [])
+                if normalization_error is None else [],
+                "removed_content_counts": cleaning.audit().get("removed_content_counts", {})
+                if normalization_error is None else {},
+                "validation_status": cleaning.validation_status if normalization_error is None else "normalization_failed",
+                "normalization_quality_score": cleaning.quality_score if normalization_error is None else 0.0,
+                "quality_reasons": list(cleaning.quality_reasons) if normalization_error is None else [],
+                "processing_eligibility": cleaning.processing_eligibility if normalization_error is None else "rejected",
+                "source_lineage": cleaning.source_lineage if normalization_error is None else {"document_id": document_id},
             }
+            # Parser-produced tables are committed independently of sentence
+            # validity, so a failed OCR/NLP page cannot erase structured data.
+            persist_structured_tables(document, section.tables, page_number)
             pii_result = redact_pii(normalized, enabled=get_settings().pii_redaction_enabled)
             normalized = pii_result.text
             page["normalized_text"] = normalized
@@ -175,6 +222,16 @@ async def process_document(job_id: str):
                 failed_section_ids.add(section.section_index)
                 page_errors.append({"page_id": page_id, "reason": page["error_reason"],
                                     "category": page["error_category"]})
+                persist_page(page)
+                continue
+            if cleaning.processing_eligibility in {"quarantined", "rejected"}:
+                page["status"] = cleaning.processing_eligibility
+                page["error_reason"] = "; ".join(cleaning.quality_reasons) or "quality policy denied processing"
+                page["error_category"] = "quality_policy"
+                page["retry_eligible"] = False
+                page["processing_duration_ms"] = round((time.perf_counter() - section_started) * 1000, 2)
+                skipped_section_ids.add(section.section_index)
+                persist_page(page)
                 continue
             update_stage(job_id, "normalization", "completed")
             if section.extraction_status == "failed":
@@ -188,6 +245,7 @@ async def process_document(job_id: str):
                 failed_section_ids.add(section.section_index)
                 page_errors.append({"page_id": page_id, "reason": page["error_reason"],
                                     "category": page["error_category"]})
+                persist_page(page)
                 continue
             if validation is None or not validation.valid:
                 page["status"] = "skipped" if validation and validation.status in {"empty", "whitespace_only"} else "failed"
@@ -200,13 +258,14 @@ async def process_document(job_id: str):
                 if page["status"] == "failed":
                     page_errors.append({"page_id": page_id, "reason": page["error_reason"],
                                         "category": page["error_category"]})
+                persist_page(page)
                 continue
             try:
                 update_stage(job_id, "segmentation", "running")
                 with metrics.timed("stage.segmentation_seconds", domain_id=document.get("domain_id")):
                     sentences = process_text(
                         normalized, document_id,
-                        (document.get("metadata") or {}).get("language") or domain_config.default_language,
+                        domain_config.default_language,
                         domain_id=document["domain_id"], source_filename=document["filename"],
                         page_number=page_number, section_index=section.section_index,
                         page_id=page_id, processing_job_id=job_id,
@@ -215,7 +274,12 @@ async def process_document(job_id: str):
                         provenance=document.get("provenance", {}),
                         pii_redacted=bool(page.get("pii_redacted")),
                         pii_redaction_counts=page.get("pii_redaction_counts", {}),
+                        language_mode=(document.get("metadata") or {}).get("language_mode", "auto"),
+                        language_hint=(document.get("metadata") or {}).get("language"),
+                        language_stats=page.setdefault("language_stats", {}),
                     )
+                    excluded_sentence_count += int((page.get("language_stats") or {}).get(
+                        "strict_excluded_sentences", 0))
             except Exception as exc:
                 page["status"] = "text_processing_failed"
                 page["quality_warnings"] = [*page["quality_warnings"], str(exc)]
@@ -228,16 +292,25 @@ async def process_document(job_id: str):
                 page["processing_duration_ms"] = round((time.perf_counter() - section_started) * 1000, 2)
                 page_errors.append({"page_id": page_id, "reason": page["error_reason"],
                                     "category": page["error_category"]})
+                persist_page(page)
                 continue
             update_stage(job_id, "segmentation", "completed")
             if section.extraction_errors:
                 page["status"] = "completed_with_warnings"
                 page["quality_warnings"] = [*page["quality_warnings"], *section.extraction_errors]
             page["sentence_count"] = len(sentences)
+            detected_languages = {sentence.get("language") for sentence in sentences if sentence.get("language")}
+            # A page may contain several sentence languages. Keep that fact in
+            # sentence metadata, but choose a deterministic physical page
+            # partition using the ingestion hint or the first detected language.
+            requested_language = (document.get("metadata") or {}).get("language")
+            page["language"] = (requested_language or
+                                (sorted(detected_languages)[0] if detected_languages else None))
             page["processing_duration_ms"] = round((time.perf_counter() - section_started) * 1000, 2)
             page["error_reason"] = None
             page["error_category"] = None
             page["retry_eligible"] = False
+            persist_page(page)
             failed_section_ids.discard(section.section_index)
             skipped_section_ids.discard(section.section_index)
             quality_sentence_count += len(sentences)
@@ -272,7 +345,7 @@ async def process_document(job_id: str):
             if pending_sentence_count >= max(1, get_settings().persistence_batch_size):
                 await flush_sentence_batches()
         await flush_sentence_batches()
-        if document.get("source_type") == "pdf":
+        if document.get("source_type") in {"pdf", "image", "docx", "pptx", "html"}:
             update_stage(job_id, "artifacts", "running")
             try:
                 with metrics.timed("stage.table_and_artifact_seconds", domain_id=document.get("domain_id")):
@@ -307,6 +380,7 @@ async def process_document(job_id: str):
             "normalized_text_available": True,
             "warnings": quality_warnings,
             "overall_score": round(sum(quality_scores) / len(quality_scores), 4) if quality_scores else 0.0,
+            "strict_excluded_sentence_count": excluded_sentence_count,
         }
         metrics.increment("successful_pages", len(completed_sections), domain_id=document.get("domain_id"))
         metrics.increment("failed_pages", len(failed_section_ids), domain_id=document.get("domain_id"))
@@ -320,6 +394,7 @@ async def process_document(job_id: str):
                duplicate_sentences=duplicate_sentences,
                near_duplicate_sentences=near_duplicate_sentences,
                total_lines=total_lines,
+               excluded_sentence_count=excluded_sentence_count,
                completed_pages=len(completed_sections), failed_pages=len(failed_section_ids),
                failed_page_ids=sorted(failed_section_ids), skipped_page_ids=sorted(skipped_section_ids),
                page_errors=page_errors, quality_summary=quality_summary,
@@ -372,3 +447,5 @@ async def process_document(job_id: str):
         metrics.set_gauge("last_document_documents_per_second",
                           1.0 / elapsed if document_success and elapsed else 0.0,
                           domain_id=document.get("domain_id"))
+        if source_temp_path:
+            source_temp_path.unlink(missing_ok=True)

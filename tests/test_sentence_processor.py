@@ -11,10 +11,11 @@ def test_short_sentences_merge_with_neighbouring_context():
     ]
 
 
-def test_ingestion_sentence_records_have_at_least_four_words_when_context_exists():
+def test_ingestion_preserves_valid_short_sentences_as_separate_records():
     rows = process_text("Yes. This is a sufficiently long sentence.", "doc-1")
-    assert len(rows) == 1
-    assert rows[0]["word_count"] >= 4
+    assert [row["text"] for row in rows] == [
+        "Yes.", "This is a sufficiently long sentence.",
+    ]
 
 
 def test_sentence_split_keeps_sentence_content():

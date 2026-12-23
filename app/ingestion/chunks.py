@@ -12,27 +12,23 @@ except ImportError:  # Keep the pipeline usable with the standard-library fallba
     pysbd = None
 
 from app.ingestion.languages import (
-    LANGUAGE_PROFILES, SUPPORTED_LANGUAGES, detect_language_info,
-    normalize_unicode_text, script_language,
+    detect_language_info, get_language_profile, normalize_unicode_text, script_language,
 )
 from app.ingestion.normalization import normalize_text
-from app.ingestion.nlp import analyze_sentence
+from app.ingestion.nlp import analyze_sentences_batch
 from app.ingestion.textquality import is_telugu_char
 
 
 _SENTENCE_END = re.compile(r"[.!?\u061f\u0964\u0965\u06d4]+[\"\u201d\u2019)\]]*")
 _URL_OR_EMAIL = re.compile(r"(?:https?://|www\.)[^\s]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", re.IGNORECASE)
 _DECIMAL = re.compile(r"(?<=\d)\.(?=\d)")
-_INDIC_INITIAL = re.compile(r"(?<!\S)(?:కె|ఎం|బి|డి|వి|సి|జి|టి|क|म|र|ब|व|স|ড)\.")
-_ABBREVIATIONS = set().union(*(profile.abbreviations for profile in LANGUAGE_PROFILES.values()))
-_ABBREVIATIONS.update({
-    "డా", "శ్రీ", "శ్రీమతి", "కుమారి", "రూ", "ప్రొ", "ச", "திரு", "திருமதி",
-    "শ্রী", "ডা", "श्री", "श्रीमती",
-})
+def _abbreviations() -> set[str]:
+    from app.ingestion.languages import language_profiles
+    return set().union(*(profile.abbreviations for profile in language_profiles().values()))
 
 
-def detect_language(text: str, hint: str | None = None) -> str | None:
-    return detect_language_info(text, hint).language
+def detect_language(text: str, hint: str | None = None, *, mode: str = "auto") -> str | None:
+    return detect_language_info(text, hint, mode=mode).language
 
 
 def _get_segmenter(language: str | None):
@@ -40,7 +36,9 @@ def _get_segmenter(language: str | None):
     if pysbd is None:
         return _FallbackSegmenter()
     try:
-        return pysbd.Segmenter(language=lang, clean=False)
+        profile = get_language_profile(lang)
+        segment_language = (profile.bcp47_tags[0] if profile and profile.bcp47_tags else lang)
+        return pysbd.Segmenter(language=segment_language.split("-", 1)[0], clean=False)
     except Exception:
         return pysbd.Segmenter(language="en", clean=False)
 
@@ -80,7 +78,7 @@ def _ends_with_abbreviation(piece: str) -> bool:
     if not piece.endswith("."):
         return False
     token = piece.rsplit(None, 1)[-1].rstrip(".").casefold()
-    if token in _ABBREVIATIONS:
+    if token in _abbreviations():
         return True
     # Only Latin initials are treated generically. Short Indic words such as
     # Telugu "నా" are valid sentence-final words and must not be merged.
@@ -93,11 +91,10 @@ def _protect_non_sentence_dots(paragraph: str) -> str:
         value = match.group(0).replace(".", "\uf000")
         protected = protected[:match.start()] + value + protected[match.end():]
     protected = _DECIMAL.sub("\uf000", protected)
-    for abbreviation in sorted(_ABBREVIATIONS, key=len, reverse=True):
+    for abbreviation in sorted(_abbreviations(), key=len, reverse=True):
         pattern = re.compile(r"(?<!\w)" + re.escape(abbreviation) + r"\.(?!\w)", re.IGNORECASE)
         protected = pattern.sub(lambda match: match.group(0)[:-1] + "\uf000", protected)
     protected = re.sub(r"\b([A-Za-z])\.", lambda match: match.group(1) + "\uf000", protected)
-    protected = _INDIC_INITIAL.sub(lambda match: match.group(0)[:-1] + "\uf000", protected)
     return protected
 
 
@@ -149,7 +146,7 @@ def _split_telugu(paragraph: str) -> list[str]:
 
 def _split_paragraph(paragraph: str, segmenter, language: str | None = None) -> list[str]:
     detected = detect_language_info(paragraph, language)
-    profile = LANGUAGE_PROFILES.get(detected.language or "")
+    profile = get_language_profile(detected.language)
     if (profile and profile.script) or script_language(paragraph):
         return _split_script_aware(paragraph, detected.language)
     try:
@@ -195,6 +192,7 @@ def split_sentences(
     extraction_method: str | None = None,
     provenance: dict | None = None, pii_redacted: bool = False,
     pii_redaction_counts: dict | None = None,
+    language_mode: str = "auto", excluded_counter: dict[str, int] | None = None,
 ) -> list[dict]:
     if not isinstance(text, str):
         raise TypeError("Input text must be a string.")
@@ -202,20 +200,28 @@ def split_sentences(
         return []
     document_id = document_id or str(uuid.uuid4())
     paragraphs = _normalize_paragraphs(text)
-    document_detection = detect_language_info(text, language)
+    document_detection = detect_language_info(text, language, mode=language_mode)
     segmenter = _get_segmenter(document_detection.language or language)
     chunks = []
     chunk_number = 1
     for paragraph_number, paragraph in enumerate(paragraphs, start=1):
         sentences = _split_paragraph(paragraph, segmenter, document_detection.language or language)
-        for sentence_number, sentence in enumerate(sentences, start=1):
-            detection = detect_language_info(sentence, document_detection.language or language)
+        candidates = []
+        for sentence in sentences:
+            detection = detect_language_info(sentence, language, mode=language_mode)
+            if language_mode == "strict" and detection.language != language:
+                if excluded_counter is not None:
+                    excluded_counter["strict_excluded_sentences"] = excluded_counter.get("strict_excluded_sentences", 0) + 1
+                continue
             original = sentence.strip()
-            normalized_sentence = normalize_text(original)
-            nlp = analyze_sentence(
-                original, normalized_text=normalized_sentence,
-                document_language=document_detection.language or language,
-            )
+            candidates.append((original, normalize_text(original), detection))
+        enriched = analyze_sentences_batch([
+            {"raw_text": original, "normalized_text": normalized_sentence,
+             "document_language": detection.language or document_detection.language,
+             "language_mode": language_mode}
+            for original, normalized_sentence, detection in candidates
+        ])
+        for sentence_number, ((original, normalized_sentence, detection), nlp) in enumerate(zip(candidates, enriched), start=1):
             chunks.append({
                 "chunk_id": f"chunk_{chunk_number:06d}",
                 "document_id": document_id,
@@ -231,14 +237,42 @@ def split_sentences(
                 "language": nlp["language"] or detection.language or document_detection.language or language,
                 "language_confidence": nlp["language_confidence"] or detection.confidence,
                 "language_detection_method": nlp["language_detection_method"],
+                "language_model_version": nlp.get("language_model_version"),
+                "language_status": nlp.get("language_status"),
                 "code_switching": nlp["code_switching"],
                 "detected_languages": nlp["detected_languages"],
                 "script": nlp.get("script"),
+                "script_confidence": nlp.get("script_confidence"), "script_method": nlp.get("script_method"),
+                "script_model_version": nlp.get("script_model_version"), "script_status": nlp.get("script_status"),
                 "sentiment": nlp["sentiment"], "sentiment_score": nlp["sentiment_score"],
+                "sentiment_confidence": nlp.get("sentiment_confidence"),
+                "sentiment_method": nlp.get("sentiment_method"),
+                "sentiment_model_version": nlp.get("sentiment_model_version"),
+                "sentiment_status": nlp.get("sentiment_status"),
                 "tone": nlp["tone"], "gender": nlp["gender"],
                 "gender_representation": nlp["gender_representation"],
+                "tone_confidence": nlp.get("tone_confidence"), "tone_method": nlp.get("tone_method"),
+                "tone_model_version": nlp.get("tone_model_version"), "tone_status": nlp.get("tone_status"),
+                "gender_confidence": nlp.get("gender_confidence"), "gender_method": nlp.get("gender_method"),
+                "gender_model_version": nlp.get("gender_model_version"), "gender_status": nlp.get("gender_status"),
                 "pos_tags": nlp["pos_tags"],
                 "pos_tagging_method": nlp["pos_tagging_method"], "entities": nlp["entities"],
+                "pos_confidence": nlp.get("pos_confidence"), "pos_model_version": nlp.get("pos_model_version"),
+                "pos_status": nlp.get("pos_status"), "entity_confidence": nlp.get("entity_confidence"),
+                "entity_method": nlp.get("entity_method"), "entity_model_version": nlp.get("entity_model_version"),
+                "entity_status": nlp.get("entity_status"), "token_count": nlp.get("token_count"),
+                "word_count_method": nlp.get("word_count_method"), "word_count_confidence": nlp.get("word_count_confidence"),
+                "word_count_status": nlp.get("word_count_status"), "quality_score": nlp.get("quality_score"),
+                "quality_reasons": nlp.get("quality_reasons"), "quality_method": nlp.get("quality_method"),
+                "quality_model_version": nlp.get("quality_model_version"), "quality_status": nlp.get("quality_status"),
+                "topic": nlp.get("topic"), "topic_confidence": nlp.get("topic_confidence"),
+                "topic_method": nlp.get("topic_method"), "topic_model_version": nlp.get("topic_model_version"),
+                "topic_status": nlp.get("topic_status"), "toxicity": nlp.get("toxicity"),
+                "toxicity_confidence": nlp.get("toxicity_confidence"), "toxicity_method": nlp.get("toxicity_method"),
+                "toxicity_model_version": nlp.get("toxicity_model_version"), "toxicity_status": nlp.get("toxicity_status"),
+                "pii_detected": nlp.get("pii_detected"), "pii_counts": nlp.get("pii_counts"),
+                "pii_confidence": nlp.get("pii_confidence"), "pii_method": nlp.get("pii_method"),
+                "pii_model_version": nlp.get("pii_model_version"), "pii_status": nlp.get("pii_status"),
                 "domain_id": domain_id,
                 "source_filename": source_filename,
                 "page_number": page_number,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from functools import lru_cache
 
@@ -55,8 +56,11 @@ def _status_index(pipe, kind: str, identifier: str, previous: dict | None,
     new_status = value.get("status")
     if old_status and old_status != new_status:
         pipe.srem(f"{prefix}{old_status}", identifier)
+        pipe.zrem(f"pdf-ingestion:jobs:{old_status}:created", identifier)
     if new_status:
         pipe.sadd(f"{prefix}{new_status}", identifier)
+        if value.get("created_at"):
+            pipe.zadd(f"pdf-ingestion:jobs:{new_status}:created", {identifier: _timestamp(value["created_at"])})
     queue_key = "pdf-ingestion:jobs:queued"
     if new_status == "queued":
         pipe.sadd(queue_key, identifier)
@@ -175,6 +179,59 @@ def append_error(batch_id: str | None, error: dict) -> None:
     _client().rpush(key, json.dumps(error, ensure_ascii=False, default=str))
 
 
+def claim_deduplication(key: str, *, record_id: str, scope: str, digest: str,
+                        ttl_seconds: int) -> tuple[bool, dict | None]:
+    """Atomically create a pending dedup claim with a lease."""
+    token = f"{record_id}:{time.time_ns()}"
+    value = {"state": "pending", "record_id": record_id, "scope": scope,
+             "digest": digest, "claim_token": token, "created_at": now()}
+    result = _client().set(key, json.dumps(value, ensure_ascii=False), nx=True,
+                           ex=max(1, int(ttl_seconds)))
+    if result:
+        return True, value
+    raw = _client().get(key)
+    try:
+        return False, json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return False, {"state": "legacy", "record_id": raw}
+
+
+def commit_deduplication_claim(key: str, *, claim_token: str, record_id: str) -> bool:
+    """CAS a pending claim to committed; never commits another worker's claim."""
+    connection = _client()
+    for _ in range(5):
+        try:
+            with connection.pipeline() as pipe:
+                pipe.watch(key)
+                raw = pipe.get(key)
+                current = json.loads(raw) if raw else {}
+                if current.get("record_id") != record_id or current.get("claim_token") != claim_token:
+                    return False
+                current.update({"state": "committed", "committed_at": now()})
+                # A plain SET removes the lease TTL: committed ownership is permanent.
+                pipe.multi(); pipe.set(key, json.dumps(current, ensure_ascii=False))
+                pipe.execute()
+                return True
+        except WatchError:
+            continue
+    return False
+
+
+def recover_deduplication_claims(prefix: str) -> int:
+    """Delete expired/orphaned pending claims; committed claims are retained."""
+    connection = _client()
+    recovered = 0
+    for key in connection.scan_iter(match=f"{prefix}*"):
+        raw = connection.get(key)
+        try:
+            value = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            value = {}
+        if value.get("state") == "pending" and connection.ttl(key) <= 0:
+            connection.delete(key); recovered += 1
+    return recovered
+
+
 def list_errors(batch_id: str) -> list[dict]:
     return [json.loads(value) for value in _client().lrange(f"pdf-ingestion:errors:{batch_id}", 0, -1)]
 
@@ -188,6 +245,21 @@ def count_jobs(statuses: set[str] | tuple[str, ...]) -> int:
     connection = _client()
     return sum(int(connection.scard(f"pdf-ingestion:jobs:status:{status}"))
                for status in statuses)
+
+
+def queue_stats(statuses: set[str] | tuple[str, ...] = ("queued", "processing")) -> dict:
+    """Return queue depth and oldest age from Redis indexes without corpus scans."""
+    connection = _client()
+    now_ts = time.time()
+    total = 0
+    oldest = None
+    for status in statuses:
+        total += int(connection.scard(f"pdf-ingestion:jobs:status:{status}"))
+        values = connection.zrange(f"pdf-ingestion:job:{status}:created", 0, 0, withscores=True)
+        if values:
+            score = float(values[0][1])
+            oldest = score if oldest is None else min(oldest, score)
+    return {"backlog": total, "oldest_age_seconds": max(0.0, now_ts - oldest) if oldest else 0.0}
 
 def ordered_identifiers(kind: str, *, start: int = 0, stop: int = 99) -> list[str]:
     key = f"pdf-ingestion:{kind}:created"

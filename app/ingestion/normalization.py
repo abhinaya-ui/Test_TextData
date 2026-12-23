@@ -11,7 +11,7 @@ from typing import Literal
 # U+200C/U+200D are required for Indic conjuncts and emoji shaping. Other
 # format characters are removed by policy below because they are invisible
 # layout controls, not linguistic content.
-PRESERVED_FORMAT_CHARACTERS = {"\u200c", "\u200d"}
+PRESERVED_FORMAT_CHARACTERS = {"\u200c", "\u200d", "\u061c"}
 REMOVED_FORMAT_CHARACTERS = {
     "\ufeff",  # BOM / zero-width no-break space
     "\u00ad",  # soft hyphen

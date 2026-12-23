@@ -9,7 +9,7 @@ from app.core.config import get_settings
 from app.core.database import initialize_database
 from app.core.logging import configure_logging
 from app.api.router import api_router
-from app.core.security import client_key, rate_limiter, request_id
+from app.core.security import authenticate, client_key, rate_limiter, request_id
 from app.workers.errors import safe_error_message
 
 logger = logging.getLogger(__name__)
@@ -64,14 +64,34 @@ def _is_ingestion_write(request: Request) -> bool:
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
     correlation_id = request_id(request)
-    logger.warning("Request validation failed", extra={"request_id": correlation_id, "error_code": "request_validation_error"})
-    return JSONResponse(status_code=422, content={"code": "request_validation_error", "message": "Request validation failed"}, headers={"X-Request-ID": correlation_id})
+    errors = exc.errors()
+
+    logger.warning(
+        "Request validation failed: %s",
+        errors,
+        extra={"request_id": correlation_id, "error_code": "request_validation_error"},
+    )
+
+    return JSONResponse(
+        status_code=422,
+        content={
+            "code": "request_validation_error",
+            "message": "Request validation failed",
+            "details": errors,
+        },
+        headers={"X-Request-ID": correlation_id},
+    )
 
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     correlation_id = request_id(request)
     try:
         if request.url.path.startswith(settings.api_prefix):
+            public_path = request.url.path.rstrip("/") in {
+                f"{settings.api_prefix}/health", f"{settings.api_prefix}/health/ready",
+            }
+            if settings.api_auth_required and not public_path:
+                authenticate(request, settings.api_key_values)
             if settings.rate_limit_enabled and _is_ingestion_write(request) and not rate_limiter.allow(
                 client_key(request), settings.rate_limit_requests, settings.rate_limit_window_seconds,
             ):

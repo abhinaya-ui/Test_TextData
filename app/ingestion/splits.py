@@ -2,10 +2,11 @@
 from __future__ import annotations
 import hashlib
 
-def assign_split(document_id: str, *, validation_ratio: float = 0.1, seed: int = 0) -> str:
+def assign_split(document_id: str, *, group_id: str | None = None,
+                 validation_ratio: float = 0.1, seed: int = 0) -> str:
     if not 0 <= validation_ratio < 1:
         raise ValueError("validation_ratio must be in [0, 1)")
-    digest = hashlib.sha256(f"{seed}:{document_id}".encode()).digest()
+    digest = hashlib.sha256(f"{seed}:{group_id or document_id}".encode()).digest()
     bucket = int.from_bytes(digest[:8], "big") / 2**64
     return "validation" if bucket < validation_ratio else "train"
 

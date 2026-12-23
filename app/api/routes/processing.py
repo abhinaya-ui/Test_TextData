@@ -1,18 +1,44 @@
 from datetime import datetime, timezone
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from app.core.state import get, job_for_document, update, ordered_identifiers
 from app.workers.celery_app import celery_app
+from app.api.pagination import decode_cursor, page_response
+from app.core.state import identifiers
 
 router = APIRouter(tags=["processing"])
 
 
 @router.get("/processing/jobs")
-def list_jobs(limit: int = 50, offset: int = 0):
-    job_ids = ordered_identifiers("job", start=offset, stop=offset + min(limit, 500) - 1)
-    return [get("job", job_id) for job_id in job_ids]
+def list_jobs(limit: int = Query(50, ge=1, le=500), cursor: str | None = None,
+              language: str | None = None, domain_id: str | None = None,
+              document_id: str | None = None, batch_id: str | None = None,
+              ingestion_type: str | None = None, job_status: str | None = None,
+              extraction_method: str | None = None, enrichment_status: str | None = None):
+    after = decode_cursor(cursor)
+    rows = []
+    for job_id in ordered_identifiers("job", start=0, stop=100000):
+        if after and job_id <= after:
+            continue
+        job = get("job", job_id)
+        document = get("document", job.get("document_id")) if job and job.get("document_id") else {}
+        metadata = (document or {}).get("metadata") or {}
+        if not job or (language and metadata.get("language") != language) or (domain_id and job.get("domain_id") != domain_id):
+            continue
+        if document_id and job.get("document_id") != document_id or batch_id and job.get("batch_id") != batch_id:
+            continue
+        if ingestion_type and metadata.get("source_kind", document.get("source_type")) != ingestion_type:
+            continue
+        if job_status and job.get("status") != job_status or extraction_method and document.get("extraction_method") != extraction_method:
+            continue
+        if enrichment_status and document.get("enrichment_status") != enrichment_status:
+            continue
+        rows.append(job)
+        if len(rows) >= limit + 1:
+            break
+    return page_response(rows, limit, "job_id")
 
 
 @router.get("/processing/jobs/{job_id}")
@@ -59,7 +85,12 @@ def document_status(document_id: str):
             "failed_pages": failed, "processing_percentage": percentage,
             "started_at": job_state.get("started_at"),
             "completed_at": job_state.get("completed_at"),
-            "latency_ms": _latency_ms(job_state), "error": job_state.get("error")}
+            "latency_ms": _latency_ms(job_state), "error": job_state.get("error"),
+            "ocr_progress": job_state.get("ocr_progress", (job_state.get("checkpoint") or {}).get("ocr")),
+            "enrichment_progress": job_state.get("enrichment_progress", (job_state.get("checkpoint") or {}).get("enrichment")),
+            "failed_urls": (job_state.get("checkpoint") or {}).get("crawl", {}).get("failed_urls", 0),
+            "retry_count": job_state.get("attempts", 0),
+            "recovery_status": job_state.get("recovery_status", "none")}
 
 
 def _latency_ms(job: dict):

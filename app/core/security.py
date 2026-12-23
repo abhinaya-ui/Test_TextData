@@ -55,6 +55,12 @@ def authenticate(request: Any, api_keys: set[str]) -> None:
     if not presented or not any(hmac.compare_digest(presented, key) for key in api_keys):
         raise HTTPException(status_code=401, detail={"code": "authentication_required", "message": "Authentication required"})
 
+
+def authorize_admin(request: Any, admin_keys: set[str]) -> None:
+    if not admin_keys:
+        raise HTTPException(status_code=503, detail={"code": "admin_auth_not_configured", "message": "Administrative authorization is not configured"})
+    authenticate(request, admin_keys)
+
 def request_id(request: Any) -> str:
     return request.headers.get("x-request-id") or hashlib.sha256(
         f"{time.time_ns()}:{id(request)}".encode()).hexdigest()[:20]

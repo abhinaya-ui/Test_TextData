@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
-const state = { batchId: null, batchDomain: null, documents: [], activeDocumentId: null, chunkOffset: 0, chunkLimit: 50, chunksLoaded: 0, chunksMore: false };
+const state = { batchId: null, batchDomain: null, documents: [], activeDocumentId: null, chunkCursor: null, chunkLimit: 50, chunksLoaded: 0, chunksMore: false };
+let languageRegistry = [];
 let batchTimer = null;
 let documentTimer = null;
 
@@ -27,7 +28,9 @@ async function resolveSelectedDomain() {
  
 async function requestJson(url, options = {}, retries = 2) {
   const timeoutMs = options.timeoutMs ?? 15000;
-  const fetchOptions = { ...options };
+  const fetchOptions = { ...options, headers: { ...(options.headers || {}) } };
+  const apiKey = sessionStorage.getItem("pdf_ingestion_api_key");
+  if (apiKey && !fetchOptions.headers["X-API-Key"]) fetchOptions.headers["X-API-Key"] = apiKey;
   delete fetchOptions.timeoutMs;
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -50,6 +53,12 @@ async function requestJson(url, options = {}, retries = 2) {
   }
   throw lastError || new Error("Request failed");
 }
+
+$("api-key-input")?.addEventListener("change", (event) => {
+  const value = event.target.value.trim();
+  if (value) sessionStorage.setItem("pdf_ingestion_api_key", value);
+  else sessionStorage.removeItem("pdf_ingestion_api_key");
+});
  
 $("pdf-file").addEventListener("change", (event) => {
   const files = [...event.target.files];
@@ -74,7 +83,10 @@ $("upload-form").addEventListener("submit", async (event) => {
   } catch (error) { return showMessage("message", error.message, true); }
   let uploadDomain;
   try { uploadDomain = await resolveSelectedDomain(); } catch (error) { return showMessage("message", error.message, true); }
-  const form = new FormData(); form.append("domain", uploadDomain); if (documentId) form.append("document_id", documentId); files.forEach((file) => form.append("files", file));
+  const form = new FormData(); form.append("domain", uploadDomain); if (documentId) form.append("document_id", documentId);
+  form.append("language_mode", $("upload-language-mode").value);
+  if ($("upload-language").value) form.append("language", $("upload-language").value);
+  files.forEach((file) => form.append("files", file));
   $("upload-button").disabled = true; showMessage("message", "Uploading batch…");
   try {
     const data = await requestJson("/api/v1/ingestion/batches", { method: "POST", body: form, timeoutMs: 0 }, 0);
@@ -116,13 +128,15 @@ $("url-form").addEventListener("submit", async (event) => {
       // Crawl the page AND the same-site pages it links to (background job).
       await submitRemoteSource("/api/v1/sources/website", {
         url, domain_id: domain, document_id: documentId,
-        max_depth: Number($("source-depth").value || 3),
+        language: $("source-language").value || null, language_mode: $("source-language-mode").value,
+        max_depth: Number($("source-depth").value || 10),
         max_pages: Number($("source-max-pages").value || 100),
       }, $("url-button"));
     } else {
       // Single page only.
       await submitRemoteSource("/api/v1/sources/url", {
         url, domain_id: domain, document_id: documentId,
+        language: $("source-language").value || null, language_mode: $("source-language-mode").value,
       }, $("url-button"));
     }
   } catch (error) { showMessage("source-message", error.message, true); }
@@ -134,7 +148,8 @@ $("wiki-form").addEventListener("submit", async (event) => {
     const domain = await resolveSelectedDomain();
     if (!domain) return showMessage("source-message", "Select a domain first.", true);
     await submitRemoteSource("/api/v1/sources/wikipedia", {
-      title: $("wiki-title").value.trim(), language: $("wiki-language").value.trim() || "en",
+      title: $("wiki-title").value.trim(), language: $("wiki-language").value || "en",
+      language_mode: $("wiki-language-mode").value,
       depth: Number($("wiki-depth").value || 0), max_pages: Number($("wiki-pages").value || 5), domain_id: domain,
     }, $("wiki-button"));
   } catch (error) { showMessage("source-message", error.message, true); }
@@ -149,6 +164,33 @@ async function loadDomains() {
   } catch { /* Keep the built-in options when the API is temporarily unavailable. */ }
 }
 loadDomains();
+
+async function loadLanguages() {
+  try {
+    const response = await requestJson("/api/v1/languages");
+    languageRegistry = response.languages || [];
+    const options = languageRegistry.filter((item) => item.enabled).map((item) => `<option value="${escapeHtml(item.code)}">${escapeHtml(item.name || item.code)}</option>`).join("");
+    ["upload-language", "source-language"].forEach((id) => {
+      const select = $(id); if (!select) return;
+      const empty = id === "upload-language" ? "<option value=\"\">No hint</option>" : "<option value=\"\">All languages</option>";
+      select.innerHTML = empty + options;
+    });
+    const wiki = $("wiki-language");
+    if (wiki) wiki.innerHTML = options || "<option value=\"en\">English</option>";
+  } catch (error) {
+    showMessage("source-message", `Language registry unavailable: ${error.message}`, true);
+  }
+}
+loadLanguages();
+
+async function loadLanguageCounts() {
+  try {
+    const statistics = await requestJson("/api/v1/statistics");
+    const counts = statistics.committed_sentence_counts_by_language || {};
+    $("language-counts").textContent = Object.entries(counts).map(([language, count]) => `${language}: ${count}`).join(" · ") || "No committed sentences yet.";
+  } catch { $("language-counts").textContent = "Language counts unavailable."; }
+}
+loadLanguageCounts();
 
 $("status-lookup-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -193,7 +235,7 @@ async function refreshBatch() {
     $("batch-status-badge").textContent = batch.status; $("batch-domain").textContent = batch.domain_id;
     const acceptedTotal = batch.accepted_documents ?? batch.total_documents ?? 0;
     $("batch-doc-count").textContent = `${(batch.completed_documents || 0) + (batch.failed_documents || 0)} / ${acceptedTotal}`;
-    $("batch-sentence-count").textContent = batch.total_sentences || 0; $("batch-unique-count").textContent = `${batch.unique_sentences || 0} / ${batch.duplicate_sentences || 0}`;
+    $("batch-sentence-count").textContent = batch.total_sentences || 0; $("batch-unique-count").textContent = `${batch.unique_sentences || 0} / ${batch.duplicate_sentences || 0}`; $("batch-progress").textContent = `${batch.completed_documents || 0} completed · ${batch.failed_documents || 0} failed · ${batch.retry_count || 0} retries`;
     if (batch.error) showMessage("batch-message", batch.error, true);
     await Promise.allSettled(state.documents.map(async (item) => {
       const status = await requestJson(`/api/v1/documents/${encodeURIComponent(item.document_id)}/status`); item.status = status.status;
@@ -221,7 +263,7 @@ async function loadDocument(value) {
 }
  
 function updateDocumentStatus(data) {
-  const total = data.total_pages || 0; $("status-badge").textContent = data.status; $("progress").textContent = `${data.processing_percentage || 0}%`; $("pages").textContent = `${(data.completed_pages || 0) + (data.failed_pages || 0)} / ${total}`; $("latency").textContent = data.latency_ms == null ? "—" : `${data.latency_ms} ms`; $("progress-bar").style.width = `${data.processing_percentage || 0}%`; $("job-error").textContent = data.error || "";
+  const total = data.total_pages || 0; $("status-badge").textContent = data.status; $("progress").textContent = `${data.processing_percentage || 0}%`; $("pages").textContent = `${(data.completed_pages || 0) + (data.failed_pages || 0)} / ${total}`; $("latency").textContent = data.latency_ms == null ? "—" : `${data.latency_ms} ms`; $("progress-bar").style.width = `${data.processing_percentage || 0}%`; $("job-error").textContent = data.error || ""; $("status-summary").textContent = `Stage: ${data.stage || "—"} · OCR: ${data.ocr_progress || "—"} · enrichment: ${data.enrichment_progress || "—"} · failed pages/URLs: ${data.failed_pages || 0}/${data.failed_urls || 0} · retry/recovery: ${data.retry_count || 0}/${data.recovery_status || "—"}`;
 }
  
 async function refreshStatus() {
@@ -235,23 +277,26 @@ async function refreshStatus() {
  
 async function loadResults(append = false) {
   if (!state.activeDocumentId) return;
-  if (!append) { state.chunkOffset = 0; state.chunksLoaded = 0; $("chunks").innerHTML = "<p class='muted'>Loading chunks…</p>"; }
+  if (!append) { state.chunkCursor = null; state.chunksLoaded = 0; $("chunks").innerHTML = "<p class='muted'>Loading chunks…</p>"; }
   const id = encodeURIComponent(state.activeDocumentId);
-  const results = await Promise.allSettled([requestJson(`/api/v1/documents/${id}/content?offset=${state.chunkOffset}&limit=${state.chunkLimit}`), append ? Promise.resolve(null) : requestJson(`/api/v1/documents/${id}/tables`), append ? Promise.resolve(null) : requestJson(`/api/v1/documents/${id}/images`)]);
+  const cursor = state.chunkCursor ? `&cursor=${encodeURIComponent(state.chunkCursor)}` : "";
+  const results = await Promise.allSettled([requestJson(`/api/v1/documents/${id}/content?limit=${state.chunkLimit}${cursor}`), append ? Promise.resolve(null) : requestJson(`/api/v1/documents/${id}/tables`), append ? Promise.resolve(null) : requestJson(`/api/v1/documents/${id}/images`)]);
   if (results[0].status === "fulfilled") {
-    const chunks = results[0].value || []; state.chunksMore = chunks.length === state.chunkLimit; state.chunkOffset += chunks.length; state.chunksLoaded += chunks.length;
+    const page = results[0].value || {}; const chunks = page.items || []; state.chunkCursor = page.next_cursor; state.chunksMore = Boolean(page.has_more); state.chunksLoaded += chunks.length;
     const html = chunks.map((item) => { const entities = Array.isArray(item.entities) ? item.entities : []; return `<article class="chunk"><div class="chunk-meta">${escapeHtml(item.chunk_id)} · page ${item.page_number ?? "—"} · ${escapeHtml(item.language || "unknown")} · ${item.word_count ?? 0} words · ${escapeHtml(item.sentiment || "neutral")} · ${escapeHtml(item.tone || "Calm")}${item.code_switching ? " · code-switched" : ""}</div>${escapeHtml(item.content)}${entities.length ? `<div class="chunk-entities">Entities: ${escapeHtml(entities.map((entity) => `${entity.text} (${entity.label})`).join(", "))}</div>` : ""}</article>`; }).join("");
     if (!append) $("chunks").innerHTML = ""; $("chunks").insertAdjacentHTML("beforeend", html || (!state.chunksLoaded ? "<p class='muted'>No sentence chunks found.</p>" : ""));
     const more = $("load-more-chunks"); if (more) more.remove();
     if (state.chunksMore) { $("chunks").insertAdjacentHTML("beforeend", '<button id="load-more-chunks" class="secondary-button" type="button">Load more sentences</button>'); $("load-more-chunks").addEventListener("click", () => loadResults(true)); }
   } else { $("chunks").innerHTML = `<p class="error">Chunks unavailable: ${escapeHtml(results[0].reason.message)}</p>`; }
-  if (!append && results[1].status === "fulfilled") $("tables").innerHTML = renderTables(results[1].value);
-  if (!append && results[2].status === "fulfilled") $("images").innerHTML = renderImages(results[2].value);
+  if (!append && results[1].status === "fulfilled") $("tables").innerHTML = renderTables(results[1].value.items || []);
+  if (!append && results[2].status === "fulfilled") $("images").innerHTML = renderImageCards(results[2].value.items || []);
 }
  
 function renderTables(items) { return items.length ? items.map((item) => `<article class="table-card"><div class="chunk-meta">page ${item.page_number} · table ${item.table_index}</div><pre>${escapeHtml(item.markdown)}</pre></article>`).join("") : "<p class='muted'>No tables found.</p>"; }
 function renderImages(items) { return items.length ? items.map((item) => `<article class="image-card"><div class="chunk-meta">page ${item.page_number} · image ${item.image_index} · confidence ${item.ocr_confidence ?? "—"}</div><pre>${escapeHtml(item.ocr_text || "No OCR text found.")}</pre>`).join("") : "<p class='muted'>No OCR image records found.</p>"; }
 function renderQualitySummary(summary) { if (!summary) { $("document-quality").innerHTML = ""; return; } $("document-quality").innerHTML = `<strong>Quality & NLP</strong><span>${summary.sentence_count ?? 0} sentences · ${summary.word_count ?? 0} words · ${summary.code_switching_sentence_count ?? 0} code-switched</span><span>${escapeHtml(Object.entries(summary.sentiment_counts || {}).map(([key, value]) => `${key}: ${value}`).join(" · ") || "No sentiment data")}</span>${summary.warnings?.length ? `<span class="quality-warning">${escapeHtml(summary.warnings.join(" "))}</span>` : ""}`; }
+
+function renderImageCards(items) { return items.length ? items.map((item) => `<article class="image-card"><div class="chunk-meta">page ${item.page_number} · image ${item.image_index} · confidence ${item.ocr_confidence ?? "—"}</div>${item.image_id ? `<img loading="lazy" alt="Extracted image" src="/api/v1/documents/${encodeURIComponent(state.activeDocumentId)}/images/${encodeURIComponent(item.image_id)}/artifact">` : ""}<pre>${escapeHtml(item.ocr_text || "No OCR text found.")}</pre></article>`).join("") : "<p class='muted'>No OCR image records found.</p>"; }
  
 $("export-batch").addEventListener("click", () => requestExport(`/api/v1/batches/${encodeURIComponent(state.batchId)}/export`));
 $("export-domain").addEventListener("click", () => requestExport(`/api/v1/domains/${encodeURIComponent(state.batchDomain)}/export`));
@@ -259,8 +304,18 @@ async function requestExport(url) { if (!state.batchId) return showMessage("batc
  
 $("search-button").addEventListener("click", runSearch);
 $("search-input").addEventListener("keydown", (event) => { if (event.key === "Enter") runSearch(); });
-async function runSearch() { const query = $("search-input")?.value.trim() || ""; if (!query) return showMessage("search-message", "Enter a search query.", true); try { const rows = await requestJson(`/api/v1/search?query=${encodeURIComponent(query)}&limit=20`); $("search-results").innerHTML = rows.length ? rows.map((row) => `<article class="chunk"><div class="chunk-meta">score ${row.score} · document ${escapeHtml(row.document_id)} · page ${row.page_number}</div>${escapeHtml(row.content)}</article>`).join("") : "<p class='muted'>No semantic matches found.</p>"; showMessage("search-message", `${rows.length} result(s).`); } catch (error) { showMessage("search-message", error.message, true); } }
+async function runSearch() { const query = $("search-input")?.value.trim() || ""; if (!query) return showMessage("search-message", "Enter a search query.", true); try { const response = await requestJson(`/api/v1/search?query=${encodeURIComponent(query)}&limit=20`); const rows = response.items || response; $("search-results").innerHTML = rows.length ? rows.map((row) => `<article class="chunk"><div class="chunk-meta">score ${row.score} · document ${escapeHtml(row.document_id)} · page ${row.page_number}</div>${escapeHtml(row.content)}</article>`).join("") : "<p class='muted'>No semantic matches found.</p>"; showMessage("search-message", `${rows.length} result(s).`); } catch (error) { showMessage("search-message", error.message, true); } }
  
+$("language-register-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await requestJson("/api/v1/languages", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: $("registry-code").value.trim(), name: $("registry-name").value.trim(), script: $("registry-script").value.trim() }) }, 0);
+    showMessage("registry-message", "Language registered; selections refreshed.");
+    await loadLanguages();
+  } catch (error) { showMessage("registry-message", error.message, true); }
+});
+
 function showMessage(id, message, error = false) { const element = $(id); if (!element) return; element.textContent = message; element.classList.toggle("error", error); }
 function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, (char) => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", "'":"&#39;", "\"":"&quot;"}[char])); }
  

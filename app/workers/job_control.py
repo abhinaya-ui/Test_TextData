@@ -1,4 +1,5 @@
 import os
+import random
 import socket
 import threading
 import time
@@ -7,6 +8,7 @@ import uuid
 from app.core.config import get_settings, resolve_storage_path
 from app.core.state import client, get, now, update, ordered_identifiers, ensure_indexes, transition
 from app.workers.errors import FailureInfo, classify_exception, safe_error_message
+from app.core.object_storage import source_exists
 
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
@@ -35,8 +37,11 @@ def claim_job(job_id: str) -> bool:
     attempts = int(job.get("attempts", 0))
     document = get("document", job.get("document_id")) if job.get("document_id") else None
     if document and document.get("file_path"):
-        source_path = resolve_storage_path(document["file_path"])
-        if not source_path.is_file():
+        try:
+            source_present = source_exists(document["file_path"])
+        except Exception:
+            source_present = resolve_storage_path(document["file_path"]).is_file()
+        if not source_present:
             finish_failed_job(
                 job_id,
                 "Stored source file is missing",
@@ -107,6 +112,7 @@ def finish_failed_job(job_id: str, error: str | BaseException, *, stage: str | N
     if retryable:
         delay = min(settings.retry_max_delay_seconds,
                     settings.retry_base_delay_seconds * (2 ** max(0, attempts - 1)))
+        delay *= random.uniform(0.8, 1.2)
         if stage in PROCESSING_STAGES:
             update_stage(job_id, stage, "retry_wait", error=safe_message, error_code=info.code)
         update("job", job_id, status="queued", stage=stage or "retry_wait",

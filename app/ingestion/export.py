@@ -36,10 +36,8 @@ EXPORT_SCHEMA = pa.schema([
 
 
 def export_batch(batch_id: str) -> dict:
-    batch = store.find("batches", batch_id=batch_id) or {}
-    if not batch:
-        from app.core.state import get
-        batch = get("batch", batch_id) or {}
+    from app.core.state import get
+    batch = get("batch", batch_id) or {}
     if not batch:
         raise ValueError(f"Batch not found: {batch_id}")
     return _export("batch", batch_id, batch["domain_id"], batch_id)
@@ -56,7 +54,9 @@ def _export(scope_type: str, scope_id: str, domain_id: str, batch_id: str | None
               "domain_id": domain_id, "batch_id": batch_id, "status": "processing",
               "created_at": now()}
     put("export", export_id, record)
-    target_dir = get_settings().parquet_dir / domain_id
+    # Exports are derived artifacts, never active dataset parts. Keep them in
+    # a separate namespace so a retry cannot become a source partition.
+    target_dir = get_settings().parquet_dir / "exports" / domain_id
     target_dir.mkdir(parents=True, exist_ok=True)
     temporary = target_dir / f".{export_id}.tmp.parquet"
     target = target_dir / f"{scope_type}-{scope_id}-{export_id}.parquet"
@@ -115,13 +115,13 @@ def _export(scope_type: str, scope_id: str, domain_id: str, batch_id: str | None
 
 def export_stream(*, domain_id: str, target: str | Path, fmt: str = "jsonl",
                   batch_id: str | None = None, split: str | None = None,
-                  dataset: str = "sentences") -> dict:
+                  dataset: str = "sentences", language: str | None = None) -> dict:
     """Stream sentence records to JSONL or CSV without accumulating the corpus."""
     if fmt not in {"jsonl", "csv"}:
         raise ValueError("stream format must be jsonl or csv")
     path = Path(target); path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
-    iterator = store.iter_rows(dataset, domain_id=require_supported_domain(domain_id))
+    iterator = store.iter_rows(dataset, domain_id=require_supported_domain(domain_id), language=language)
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = None
         for row in iterator:
@@ -139,7 +139,8 @@ def export_stream(*, domain_id: str, target: str | Path, fmt: str = "jsonl",
                 writer.writerow(record)
             count += 1
     manifest = {"format": fmt, "dataset": dataset, "domain_id": domain_id, "batch_id": batch_id,
-                "split": split, "row_count": count, "processing_version": get_settings().processing_version}
+                "split": split, "language": language, "row_count": count,
+                "processing_version": get_settings().processing_version}
     path.with_suffix(path.suffix + ".manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {**manifest, "file_path": str(path)}
 

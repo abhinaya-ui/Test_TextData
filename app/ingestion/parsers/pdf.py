@@ -19,7 +19,7 @@ class PdfParser:
     def __init__(self, ocr_enabled: bool = True):
         self.ocr_enabled = ocr_enabled
 
-    def parse(self, path: str | Path, mime_type: str | None = None, *, document_id=None, source_filename=None) -> ParsedDocument:
+    def parse(self, path: str | Path, mime_type: str | None = None, *, document_id=None, source_filename=None, language=None) -> ParsedDocument:
         file_name = source_filename or Path(path).name
         settings = get_settings()
         try:
@@ -75,12 +75,13 @@ class PdfParser:
                     if self.ocr_enabled and settings.ocr_enabled:
                         try:
                             from app.ingestion.ocr import extract_text
+                            from app.ingestion.languages import ocr_language_mapping
                             image_bytes = page.get_pixmap(
                                 dpi=settings.ocr_dpi, alpha=False,
                             ).tobytes("png")
                             text, confidence = extract_text(
                                 image_bytes,
-                                languages=settings.ocr_languages,
+                                languages=ocr_language_mapping(language, settings.ocr_engine) or getattr(settings, "tesseract_languages", None) or settings.ocr_languages,
                                 max_workers=settings.ocr_max_workers,
                                 engine=settings.ocr_engine,
                             )

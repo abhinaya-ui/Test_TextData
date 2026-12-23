@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import re
 
 from functools import lru_cache
 from pathlib import Path
@@ -27,6 +28,31 @@ MAX_IMAGE_PIXELS = 100_000_000
 SUPPORTED_ENGINES = {"auto", "ocria-nano", "tesseract"}
 
 _parse_lock = Lock()
+
+
+def preprocess_image(image_bytes: bytes) -> bytes:
+    """Apply bounded, configurable preprocessing without changing source bytes."""
+    settings = __import__("app.core.config", fromlist=["get_settings"]).get_settings()
+    with Image.open(BytesIO(image_bytes)) as source:
+        image = source.convert("L")
+        scale = max(1.0, float(getattr(settings, "ocr_upscale", 1.0)))
+        if scale != 1.0:
+            image = image.resize((round(image.width * scale), round(image.height * scale)))
+        if getattr(settings, "ocr_preprocess_contrast", True):
+            from PIL import ImageOps
+            image = ImageOps.autocontrast(image)
+        if getattr(settings, "ocr_preprocess_denoise", True):
+            from PIL import ImageFilter
+            image = image.filter(ImageFilter.MedianFilter(size=3))
+        if getattr(settings, "ocr_preprocess_binarize", False):
+            image = image.point(lambda value: 255 if value > 160 else 0)
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
+def _corrupted(text: str) -> bool:
+    return bool(text and ("\ufffd" in text or sum(ord(c) < 32 and c not in "\n\r\t" for c in text) / len(text) > 0.02))
 
 
 @lru_cache(maxsize=1)
@@ -158,7 +184,9 @@ def _extract_tesseract(image_bytes: bytes, languages: str) -> tuple[str, Optiona
         available = set(pytesseract.get_languages(config=""))
         requested = [item.strip() for item in (languages or "eng").split("+") if item.strip()]
         usable = [item for item in requested if item in available]
-        lang = "+".join(usable) or ("eng" if "eng" in available else None)
+        # Never substitute English for a requested language. An unavailable
+        # traineddata file is an explicit OCR failure, not a successful result.
+        lang = "+".join(usable) if usable and len(usable) == len(requested) else None
         if not lang:
             raise RuntimeError("No requested Tesseract language data is installed")
         with Image.open(BytesIO(image_bytes)) as image:
@@ -218,19 +246,27 @@ def extract_text(
         )
 
     _validate_image(image_bytes)
+    try:
+        processed = preprocess_image(image_bytes)
+    except Exception:
+        # Validation is authoritative; this fallback preserves compatibility
+        # with callers that provide a test double after validation.
+        processed = image_bytes
 
     with metrics.timed("stage.ocr_seconds", engine=engine):
         with _ocr_semaphore(max_workers):
             if engine == "tesseract":
-                text, confidence = _extract_tesseract(image_bytes, languages)
+                text, confidence = _extract_tesseract(processed, languages)
             elif engine == "auto":
                 try:
-                    text, confidence = _extract_ocria(image_bytes)
+                    text, confidence = _extract_ocria(processed)
+                    if not text.strip() or (confidence is not None and confidence < min_confidence) or _corrupted(text):
+                        raise RuntimeError("primary OCR result was empty, low-confidence, or corrupted")
                 except Exception as first_error:
                     logger.warning("LiteParse OCR failed; trying Tesseract fallback: %s", first_error)
-                    text, confidence = _extract_tesseract(image_bytes, languages)
+                    text, confidence = _extract_tesseract(processed, languages)
             else:
-                text, confidence = _extract_ocria(image_bytes)
+                text, confidence = _extract_ocria(processed)
 
     if text and "\ufffd" in text:
         raise RuntimeError("OCR returned Unicode replacement characters")

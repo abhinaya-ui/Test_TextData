@@ -16,6 +16,14 @@ def test_parquet_persistence_retains_canonical_and_duplicate(monkeypatch, tmp_pa
     import app.ingestion.persistence as persistence
     parquet = ParquetStore(tmp_path / "parquet")
     monkeypatch.setattr(persistence, "store", parquet)
+    claims = {}
+    def claim(key, **kwargs):
+        if key not in claims:
+            claims[key] = {"state": "pending", "record_id": kwargs["record_id"], "claim_token": "t"}
+            return True, claims[key]
+        return False, claims[key]
+    monkeypatch.setattr(persistence, "claim_deduplication", claim)
+    monkeypatch.setattr(persistence, "commit_deduplication_claim", lambda *args, **kwargs: True)
     text = "This is one sufficiently long sentence."
     rows = [_sentence(text, 1), _sentence(text, 2)]
     rows[1]["content_hash"] = rows[0]["content_hash"]

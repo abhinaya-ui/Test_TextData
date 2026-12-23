@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile
+from typing import Literal
 from pydantic import BaseModel, Field, HttpUrl
 from starlette.datastructures import Headers
 
@@ -28,12 +29,13 @@ class UrlIngestionRequest(BaseModel):
     # crawl=True (default): also follow same-site inner links.
     # crawl=False: fetch only this single page.
     crawl: bool = True
-    language: str | None = Field(None, min_length=2, max_length=4)
-    max_pages: int = Field(100, ge=1, le=10000)
-    max_depth: int = Field(3, ge=0, le=10)
-    concurrency: int = Field(5, ge=1, le=20)
+    language: str | None = Field(None, min_length=2, max_length=16)
+    language_mode: Literal["auto", "hint", "strict"] = "auto"
+    max_pages: int = Field(100, ge=1, le=100000)
+    max_depth: int = Field(10, ge=0, le=10)
+    concurrency: int = Field(10, ge=1, le=20)
     timeout: float = Field(20.0, gt=0, le=120)
-    request_delay: float = Field(0.25, ge=0, le=60)
+    request_delay: float = Field(0.1, ge=0, le=60)
     max_retries: int = Field(2, ge=0, le=5)
     allowed_subdomains: list[str] = Field(default_factory=list, max_length=50)
 
@@ -41,6 +43,7 @@ class UrlIngestionRequest(BaseModel):
 class WikipediaIngestionRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=300)
     language: str = Field("en", min_length=2, max_length=12)
+    language_mode: Literal["auto", "hint", "strict"] = "hint"
     depth: int = Field(0, ge=0, le=2)
     max_pages: int = Field(5, ge=1, le=25)
     domain_id: str = DEFAULT_DOMAIN_ID
@@ -49,14 +52,14 @@ class WikipediaIngestionRequest(BaseModel):
 
 class WebsiteIngestionRequest(BaseModel):
     url: HttpUrl
-    # Optional language filter: te, hi, mr, ta, bn, as, kn, ml, gu, pa, or, ur, en.
-    # None keeps all supported Indic scripts and lets the sentence pipeline detect each one.
-    language: str | None = Field(None, min_length=2, max_length=4)
-    max_pages: int = Field(100, ge=1, le=10000)
-    max_depth: int = Field(3, ge=0, le=10)
-    concurrency: int = Field(5, ge=1, le=20)
+    # Optional registry language hint. Auto mode retains all languages.
+    language: str | None = Field(None, min_length=2, max_length=16)
+    language_mode: Literal["auto", "hint", "strict"] = "auto"
+    max_pages: int = Field(100, ge=1, le=100000)
+    max_depth: int = Field(10, ge=0, le=10)
+    concurrency: int = Field(10, ge=1, le=20)
     timeout: float = Field(20.0, gt=0, le=120)
-    request_delay: float = Field(0.25, ge=0, le=60)
+    request_delay: float = Field(0.1, ge=0, le=60)
     max_retries: int = Field(2, ge=0, le=5)
     allowed_subdomains: list[str] = Field(default_factory=list, max_length=50)
     domain_id: str = DEFAULT_DOMAIN_ID
@@ -69,19 +72,26 @@ async def ingest_url(request: UrlIngestionRequest):
     if request.crawl:
         return await ingest_website(WebsiteIngestionRequest(
             url=request.url, domain_id=request.domain_id, document_id=request.document_id,
-            language=request.language, max_pages=request.max_pages, max_depth=request.max_depth,
+            language=request.language, language_mode=request.language_mode,
+            max_pages=request.max_pages, max_depth=request.max_depth,
             concurrency=request.concurrency, timeout=request.timeout,
             request_delay=request.request_delay, max_retries=request.max_retries,
             allowed_subdomains=request.allowed_subdomains,
         ))
     try:
         _validate_domain(request.domain_id)
-        content, content_type, normalized_url = fetch_url(str(request.url))
+        if request.language_mode == "strict" and not request.language:
+            raise HTTPException(422, "strict language mode requires a language")
+        language = validate_crawl_language(request.language)
+        content, content_type, normalized_url = await asyncio.to_thread(
+            fetch_url, str(request.url), language=language,
+        )
         filename = _filename_for(content_type, normalized_url)
         upload = _upload_file(content, filename, content_type)
         return await _accept_upload(
             upload, domain_id=request.domain_id, document_id=request.document_id,
-            source_metadata={"source_kind": "url", "source_url": normalized_url},
+            source_metadata={"source_kind": "url", "source_url": normalized_url,
+                             "language": language, "language_mode": request.language_mode},
         )
     except SourceFetchError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -92,8 +102,13 @@ async def ingest_wikipedia(request: WikipediaIngestionRequest):
     """Crawl Wikipedia articles and ingest the combined text as one document."""
     try:
         _validate_domain(request.domain_id)
-        text, sources = crawl_wikipedia(
-            request.title, language=request.language, depth=request.depth,
+        if request.language_mode == "strict" and not request.language:
+            raise HTTPException(422, "strict language mode requires a language")
+        language = validate_crawl_language(request.language)
+        if not language:
+            raise SourceFetchError("Wikipedia language is required")
+        text, sources = await asyncio.to_thread(
+            crawl_wikipedia, request.title, language=language, depth=request.depth,
             max_pages=request.max_pages,
         )
         upload = _upload_file(
@@ -104,7 +119,8 @@ async def ingest_wikipedia(request: WikipediaIngestionRequest):
             source_metadata={
                 "source_kind": "wikipedia", "wikipedia_title": request.title,
                 "wikipedia_language": request.language, "wikipedia_depth": request.depth,
-                "wikipedia_pages": sources,
+                "wikipedia_pages": sources, "language": language,
+                "language_mode": request.language_mode,
             },
         )
         return {"document": document, "crawled_pages": sources, "status": "processing"}
@@ -117,6 +133,8 @@ async def ingest_website(request: WebsiteIngestionRequest):
     """Queue a recursive website crawl; crawling continues independently of the UI."""
     try:
         _validate_domain(request.domain_id)
+        if request.language_mode == "strict" and not request.language:
+            raise HTTPException(422, "strict language mode requires a language")
         language = validate_crawl_language(request.language)
         settings = get_settings()
         pending_jobs = await asyncio.to_thread(count_jobs, {"queued", "processing"})
@@ -130,8 +148,9 @@ async def ingest_website(request: WebsiteIngestionRequest):
             domain_id=request.domain_id,
             document_id=request.document_id,
             crawl_options={
-                "seed_url": seed_url, "language": language, "max_pages": request.max_pages,
-                "max_depth": request.max_depth, "concurrency": request.concurrency,
+                "seed_url": seed_url, "language": language, "language_mode": request.language_mode,
+                "max_pages": request.max_pages, "max_depth": request.max_depth,
+                "concurrency": request.concurrency,
                 "timeout": request.timeout, "request_delay": request.request_delay,
                 "max_retries": request.max_retries,
                 "allowed_subdomains": request.allowed_subdomains,

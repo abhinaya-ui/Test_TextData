@@ -55,6 +55,7 @@ class DocumentParser(Protocol):
         *,
         document_id: str | None = None,
         source_filename: str | None = None,
+        language: str | None = None,
     ) -> ParsedDocument:
         ...
 
@@ -77,10 +78,10 @@ class ParserRegistry:
         *,
         document_id: str | None = None,
         source_filename: str | None = None,
+        language: str | None = None,
     ) -> ParsedDocument:
-        return self.get(source_type).parse(
-            path,
-            mime_type,
-            document_id=document_id,
-            source_filename=source_filename,
-        )
+        parser = self.get(source_type)
+        kwargs = {"document_id": document_id, "source_filename": source_filename}
+        if language is not None and source_type in {"pdf", "image"}:
+            kwargs["language"] = language
+        return parser.parse(path, mime_type, **kwargs)

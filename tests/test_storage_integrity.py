@@ -14,7 +14,7 @@ def test_explicit_schema_survives_none_then_value_parts(tmp_path: Path):
     parquet.append("sentences", [{"domain_id": "d", "record_id": "r2", "page_number": 2}], name="two")
     rows = parquet.rows("sentences", domain_id="d")
     assert {row["record_id"] for row in rows} == {"r1", "r2"}
-    metadata = pq.read_metadata(tmp_path / "d" / "sentences" / "part-one.parquet").metadata
+    metadata = pq.read_metadata(next((tmp_path / "undetermined" / "d" / "sentences").glob("part-one-*.parquet"))).metadata
     assert metadata[b"schema_version"] == str(SCHEMA_VERSION).encode()
 
 

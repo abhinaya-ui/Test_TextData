@@ -99,7 +99,9 @@ def validate_file(
             _validate_html(file_path)
         except Exception as exc:
             raise FileValidationError(f"Malformed HTML: {exc}") from exc
-    elif source_type == "docx":
+    elif source_type in {"docx", "odt", "epub", "pptx", "xlsx"}:
+        _validate_zip_container(file_path, max_size or MAX_FILE_SIZE)
+    if source_type == "docx":
         try:
             _validate_docx_xml(file_path)
         except Exception as exc:
@@ -109,7 +111,11 @@ def validate_file(
     elif source_type == "image":
         try:
             from PIL import Image
+            Image.MAX_IMAGE_PIXELS = min(getattr(Image, "MAX_IMAGE_PIXELS", 89_478_485) or 89_478_485, 100_000_000)
             with Image.open(file_path) as image:
+                width, height = image.size
+                if width * height > 100_000_000:
+                    raise ValueError("Image dimensions exceed the safe pixel limit")
                 image.verify()
         except Exception as exc:
             raise FileValidationError(f"Invalid image file: {type(exc).__name__}") from exc
@@ -163,6 +169,24 @@ def _validate_docx_xml(path: Path) -> None:
     with zipfile.ZipFile(path) as archive:
         for name in ("[Content_Types].xml", "word/document.xml"):
             ElementTree.fromstring(archive.read(name))
+
+
+def _validate_zip_container(path: Path, max_size: int) -> None:
+    """Reject traversal, excessive members, and decompression bombs before parsing."""
+    with zipfile.ZipFile(path) as archive:
+        infos = archive.infolist()
+        if len(infos) > 10_000:
+            raise FileValidationError("Archive contains too many members")
+        total = 0
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or any(part in {"", ".", ".."} for part in name.split("/")):
+                raise FileValidationError("Archive contains an unsafe path")
+            total += max(0, int(info.file_size))
+            if info.compress_size and info.file_size / info.compress_size > 1000:
+                raise FileValidationError("Archive member compression ratio is unsafe")
+            if total > max(1, max_size) * 10:
+                raise FileValidationError("Archive uncompressed size exceeds the safe limit")
 
 
 def _mime_for(source_type: str, filename: str) -> str:

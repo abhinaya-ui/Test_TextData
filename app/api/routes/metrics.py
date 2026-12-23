@@ -1,7 +1,8 @@
 from fastapi import APIRouter
 
 from app.core.metrics import metrics
-from app.core.state import count_jobs
+from app.core.state import count_jobs, queue_stats
+from app.core.parquet_store import store
 
 router = APIRouter(tags=["metrics"])
 
@@ -10,7 +11,9 @@ router = APIRouter(tags=["metrics"])
 def read_metrics():
     snapshot = metrics.snapshot()
     try:
-        snapshot["gauges"]["queue_size"] = count_jobs({"queued", "processing"})
+        queue = queue_stats()
+        snapshot["gauges"]["queue_size"] = queue["backlog"]
+        snapshot["gauges"]["queue_oldest_age_seconds"] = queue["oldest_age_seconds"]
     except Exception:
         snapshot["gauges"]["queue_size"] = None
     snapshot["system"] = metrics.system_snapshot()
@@ -34,4 +37,5 @@ def read_statistics():
         "language_distribution": {key.split("language=", 1)[1].split(",", 1)[0]: value for key, value in counters.items() if key.startswith("language_detected|") and "language=" in key},
         "script_distribution": {key.split("script=", 1)[1].split(",", 1)[0]: value for key, value in counters.items() if key.startswith("script_detected|") and "script=" in key},
         "timings": snapshot.get("timings", {}), "gauges": snapshot.get("gauges", {}),
+        "committed_sentence_counts_by_language": store.committed_counts("sentences"),
     }

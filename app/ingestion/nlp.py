@@ -8,10 +8,29 @@ the conservative fallback keeps the record complete and marks its method.
 from __future__ import annotations
 
 import re
+import hashlib
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from app.ingestion.languages import detect_language_info, script_counts
 from app.ingestion.normalization import normalize_text
+from app.ingestion.quality import score_text
+from app.ingestion.pii import PATTERNS
+from app.ingestion.nlp_registry import MODEL_REGISTRY, ModelSpec
+
+NLP_MODEL_VERSION = "deterministic-nlp-v2"
+for _name, _capability in (
+    ("language_identification", "language_identification"),
+    ("script_identification", "script_identification"),
+    ("code_switching", "code_switching_detection"),
+    ("sentiment", "sentiment_classification"), ("tone", "tone_classification"),
+    ("gender_representation", "explicit_gender_representation"),
+    ("ner", "named_entity_recognition"), ("pos", "pos_tagging"),
+    ("quality", "text_quality"), ("pii", "pii_detection"),
+    ("topic", "topic_classification"), ("toxicity", "toxicity_classification"),
+):
+    MODEL_REGISTRY.register(ModelSpec(_name, NLP_MODEL_VERSION, (_capability,), optional=True))
 
 
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
@@ -22,6 +41,23 @@ _HONORIFIC_NAME = re.compile(
     r"(?:Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Prof\.?|श्री|श्रीमती|डॉ\.?|திரு|திருமதி)\s+([^,.;:!?\n]+)",
     re.IGNORECASE,
 )
+
+
+def _tokenize(text: str) -> list[str]:
+    """Tokenize by Unicode letters while retaining Indic marks and joiners."""
+    tokens: list[str] = []
+    current: list[str] = []
+    for char in text:
+        category = __import__("unicodedata").category(char)
+        if category.startswith("L") or category.startswith("M") or char in {"\u200c", "\u200d"}:
+            current.append(char)
+        elif category.startswith("N"):
+            current.append(char)
+        elif current:
+            tokens.append("".join(current)); current = []
+    if current:
+        tokens.append("".join(current))
+    return tokens
 
 _POSITIVE = {
     "good", "great", "excellent", "happy", "success", "successful", "love", "ช",
@@ -76,18 +112,24 @@ _MALE_HONORIFICS = re.compile(
 )
 
 
-def analyze_sentence(raw_text: str, *, normalized_text: str | None = None,
-                     document_language: str | None = None) -> dict:
+def _analyze_sentence_legacy(raw_text: str, *, normalized_text: str | None = None,
+                     document_language: str | None = None,
+                     language_mode: str = "auto") -> dict:
     """Return reproducible NLP fields for one sentence."""
     raw = raw_text or ""
     normalized = normalized_text if normalized_text is not None else normalize_text(raw)
-    tokens = _WORD.findall(normalized)
+    tokens = _tokenize(normalized)
     lowered = {token.casefold() for token in tokens}
-    detection = detect_language_info(normalized, document_language)
+    detection = detect_language_info(normalized, document_language, mode=language_mode)
     scripts = script_counts(normalized)
-    languages = [language for language, count in scripts.items() if count >= 2]
-    if detection.language and detection.language not in languages:
-        languages.append(detection.language)
+    languages = list(detection.detected_languages)
+    # Detect independent script spans, rather than treating script names as
+    # language labels. This keeps Hindi/Marathi and Bengali/Assamese distinct.
+    for script in scripts:
+        span = "".join(char for char in normalized if script_counts(char).get(script))
+        span_detection = detect_language_info(span, document_language, mode=language_mode)
+        if span_detection.language and span_detection.language not in languages:
+            languages.append(span_detection.language)
     code_switching = _is_code_switched(normalized, document_language, detection.language, scripts)
     sentiment = _sentiment(lowered)
     gender_representation = _gender_representation(lowered, raw)
@@ -114,6 +156,135 @@ def analyze_sentence(raw_text: str, *, normalized_text: str | None = None,
         "pos_tagging_method": _pos_method(tokens, detection.language),
         "entities": _entities(raw),
     }
+
+
+def _sentiment_with_negation(text: str) -> tuple[str, float, float]:
+    tokens = [token.casefold() for token in _tokenize(text)]
+    positive = negative = 0
+    negations = {"not", "no", "never", "neither", "nor", "n't", "नहीं", "ना", "न", "இல்லை", "కాదు", "নয়", "নেই", "नाही"}
+    for index, token in enumerate(tokens):
+        negated = any(item in negations for item in tokens[max(0, index - 3):index])
+        if token in _POSITIVE:
+            negative += int(negated)
+            positive += int(not negated)
+        elif token in _NEGATIVE:
+            positive += int(negated)
+            negative += int(not negated)
+    if positive and negative:
+        return "mixed", round((positive - negative) / (positive + negative), 3), 0.80
+    if positive:
+        return "positive", 1.0, 0.80
+    if negative:
+        return "negative", -1.0, 0.80
+    if any(token in {"okay", "ok", "fine", "normal", "neutral", "ठीक", "சரி", "సరే"} for token in tokens):
+        return "neutral", 0.0, 0.70
+    return "unknown", 0.0, 0.0
+
+
+def _enrich_one(item: dict[str, Any]) -> dict[str, Any]:
+    raw = item.get("raw_text") or ""
+    normalized = item.get("normalized_text")
+    result = _analyze_sentence_legacy(
+        raw, normalized_text=normalized,
+        document_language=item.get("document_language"),
+        language_mode=item.get("language_mode", "auto"),
+    )
+    sentiment, sentiment_score, sentiment_confidence = _sentiment_with_negation(result["normalized_text"])
+    if (result.get("code_switching") and len(result.get("detected_languages") or []) <= 1
+            and len([count for count in script_counts(result["normalized_text"]).values() if count >= 2]) <= 1):
+        # A single-script, single-language sentence is not code-switched merely
+        # because it contains ASCII punctuation or digits.
+        result["code_switching"] = False
+    tone = result.get("tone")
+    tone = {"Aggressive": "aggressive", "Calm": "unknown"}.get(tone, tone or "unknown")
+    gender = result.get("gender_representation") or "unknown"
+    tokens = {token.casefold() for token in _tokenize(result["normalized_text"])}
+    if tokens & {"nonbinary", "non-binary", "genderqueer", "agender"}:
+        gender = "nonbinary_explicit"
+    elif gender == "unknown" and tokens & {"person", "people", "individual", "they", "them", "their"}:
+        gender = "gender_neutral"
+    result.update({
+        "sentiment": sentiment, "sentiment_score": sentiment_score,
+        "sentiment_confidence": sentiment_confidence,
+        "sentiment_method": "lexicon_negation_fallback",
+        "sentiment_model_version": NLP_MODEL_VERSION,
+        "sentiment_status": "completed" if sentiment != "unknown" else "unknown",
+        "tone": tone, "tone_confidence": 0.78 if tone != "unknown" else 0.0,
+        "tone_method": "deterministic_cue_fallback" if tone != "unknown" else "unknown",
+        "tone_model_version": NLP_MODEL_VERSION,
+        "tone_status": "completed" if tone != "unknown" else "unknown",
+        "gender_representation": gender,
+        "gender_confidence": 0.95 if gender not in {"unknown", "gender_neutral"} else (0.70 if gender == "gender_neutral" else 0.0),
+        "gender_method": "explicit_terms_only", "gender_model_version": NLP_MODEL_VERSION,
+        "gender_status": "completed",
+        "token_count": result.get("word_count", 0),
+        "word_count_method": "unicode_regex_fallback", "word_count_confidence": 0.98,
+        "word_count_status": "completed",
+        "language_model_version": NLP_MODEL_VERSION,
+        "language_status": "completed" if result.get("language") else "unknown",
+        "script_confidence": 1.0 if result.get("script") else 0.0,
+        "script_method": "unicode_script_ranges", "script_model_version": NLP_MODEL_VERSION,
+        "script_status": "completed" if result.get("script") else "unknown",
+        "code_switching_confidence": 0.95 if not result.get("code_switching") else 0.85,
+        "code_switching_method": "script_and_language_consistency",
+        "code_switching_model_version": NLP_MODEL_VERSION,
+        "code_switching_status": "completed",
+    })
+    result["pos_tags"] = [{**tag, "confidence": tag.get("confidence", 0.45),
+                            "method": tag.get("method", result.get("pos_tagging_method", "fallback")),
+                            "model_version": NLP_MODEL_VERSION, "status": "completed"}
+                           for tag in result.get("pos_tags", [])]
+    result.update({
+        "pos_confidence": 0.80 if result.get("pos_tagging_method") == "nltk" else 0.45,
+        "pos_model_version": NLP_MODEL_VERSION, "pos_status": "completed",
+        "entity_confidence": 0.78 if result.get("entities") else 0.0,
+        "entity_method": "regex_and_honorific_fallback", "entity_model_version": NLP_MODEL_VERSION,
+        "entity_status": "completed",
+    })
+    result["entities"] = [{**entity, "confidence": entity.get("confidence", 0.78),
+                           "model_version": NLP_MODEL_VERSION, "status": "completed"}
+                          for entity in result.get("entities", [])]
+    quality = score_text(result["normalized_text"], language_confidence=result.get("language_confidence"))
+    pii_counts = {name: len(pattern.findall(result["normalized_text"])) for name, pattern in PATTERNS.items()}
+    pii_counts = {name: count for name, count in pii_counts.items() if count}
+    result.update({
+        "quality_score": quality["overall"], "quality_reasons": quality["reasons"],
+        "quality_method": "text_quality_heuristic", "quality_model_version": NLP_MODEL_VERSION,
+        "quality_status": "completed", "topic": None, "topic_confidence": None,
+        "topic_method": "unavailable", "topic_model_version": None, "topic_status": "unavailable",
+        "toxicity": None, "toxicity_confidence": None, "toxicity_method": "unavailable",
+        "toxicity_model_version": None, "toxicity_status": "unavailable",
+        "pii_detected": bool(pii_counts), "pii_counts": pii_counts,
+        "pii_confidence": 0.99, "pii_method": "regex_fallback",
+        "pii_model_version": NLP_MODEL_VERSION, "pii_status": "detected" if pii_counts else "completed",
+    })
+    return result
+
+
+def analyze_sentences_batch(items: list[dict[str, Any]], *, max_workers: int = 4) -> list[dict[str, Any]]:
+    """Process bounded batches concurrently while loading no network models."""
+    if not items:
+        return []
+    workers = max(1, min(int(max_workers), len(items)))
+    def cached(item):
+        text = str(item.get("normalized_text") or item.get("raw_text") or "")
+        key = "sentence:" + hashlib.sha256(
+            f"{item.get('document_language')}:{item.get('language_mode', 'auto')}:{text}".encode("utf-8")
+        ).hexdigest()
+        return MODEL_REGISTRY.cached(key, lambda: _enrich_one(item))
+    output = []
+    for start in range(0, len(items), max(1, int(MODEL_REGISTRY.max_batch_size))):
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nlp-enrich") as executor:
+            output.extend(executor.map(cached, items[start:start + MODEL_REGISTRY.max_batch_size]))
+    return output
+
+
+def analyze_sentence(raw_text: str, *, normalized_text: str | None = None,
+                     document_language: str | None = None,
+                     language_mode: str = "auto") -> dict:
+    return analyze_sentences_batch([{"raw_text": raw_text, "normalized_text": normalized_text,
+                                     "document_language": document_language,
+                                     "language_mode": language_mode}], max_workers=1)[0]
 
 
 def _is_code_switched(text: str, document_language: str | None,

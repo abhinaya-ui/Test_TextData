@@ -12,7 +12,7 @@ class StructuredFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
         for key in ("job_id", "document_id", "stage", "error_code", "error_kind",
-                    "domain_id", "language", "duration_ms"):
+                    "domain_id", "language", "duration_ms", "correlation_id", "request_id"):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         if record.exc_info:

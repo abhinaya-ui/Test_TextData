@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import logging
 import time
+from typing import Literal
 from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from app.core.config import get_settings
@@ -31,6 +32,7 @@ def _queue_job(job_id: str | None) -> None:
                 task_name,
                 args=[job_id],
                 task_id=f"{task_prefix}-{job_id}",
+                queue="crawl" if is_crawl else "ingestion",
             )
         except Exception as exc:
             logger.error("Celery dispatch failed", extra={"job_id": job_id, "error_code": "queue_dispatch_failed"})
@@ -48,6 +50,8 @@ async def _accept_upload(
     reject_duplicates: bool = False,
     document_id: str | None = None,
     source_metadata: dict | None = None,
+    language: str | None = None,
+    language_mode: Literal["auto", "hint", "strict"] = "auto",
 ) -> UploadResponse:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Uploaded file has no filename.")
@@ -55,6 +59,8 @@ async def _accept_upload(
         require_supported_domain(domain_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if language_mode == "strict" and not language:
+        raise HTTPException(status_code=422, detail="strict language mode requires a language")
     max_pending_jobs = get_settings().max_pending_jobs
     pending_jobs = await asyncio.to_thread(count_jobs, {"queued", "processing"})
     if max_pending_jobs > 0 and pending_jobs >= max_pending_jobs:
@@ -84,7 +90,8 @@ async def _accept_upload(
             store.accept_document,
             file.filename, temporary, domain_id=domain_id, batch_id=batch_id,
             declared_mime_type=file.content_type, document_id=document_id,
-            source_metadata=source_metadata,
+            source_metadata={**(source_metadata or {}), "language": language,
+                             "language_mode": language_mode},
         )
         if reject_duplicates and store.was_duplicate:
             raise HTTPException(status_code=409, detail="Duplicate upload")
@@ -130,13 +137,18 @@ async def _accept_upload(
 async def upload_document(
     file: UploadFile = File(...), domain_id: str = Form(DEFAULT_DOMAIN_ID),
     document_id: str | None = Form(None),
+    language: str | None = Form(None),
+    language_mode: Literal["auto", "hint", "strict"] = Form("auto"),
 ):
-    return await _accept_upload(file, domain_id=domain_id, document_id=document_id)
+    return await _accept_upload(file, domain_id=domain_id, document_id=document_id,
+                                language=language, language_mode=language_mode)
 
 
 @router.post("/documents/upload-batch", response_model=BatchUploadResponse, status_code=202)
 async def upload_documents(
     files: list[UploadFile] = File(...), domain_id: str = Form(DEFAULT_DOMAIN_ID),
+    language: str | None = Form(None),
+    language_mode: Literal["auto", "hint", "strict"] = Form("auto"),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="Select at least one file.")
@@ -144,7 +156,8 @@ async def upload_documents(
     documents, errors = [], []
     for file in files:
         try:
-            documents.append(await _accept_upload(file, domain_id=domain_id))
+            documents.append(await _accept_upload(file, domain_id=domain_id,
+                                                  language=language, language_mode=language_mode))
         except HTTPException as exc:
             errors.append({"filename": file.filename or "unknown", "error": str(exc.detail)})
 

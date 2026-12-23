@@ -18,12 +18,10 @@ class DomainConfig:
     name: str
     description: str
     default_language: str = "en"
-    # Shared language registry used by uploads, website crawling, and NLP.
-    # Hindi/Marathi share Devanagari; Bengali/Assamese share Bengali script,
-    # but the language detector resolves them using hints and vocabulary.
-    allowed_languages: tuple[str, ...] = (
-        "en", "hi", "mr", "te", "ta", "bn", "as", "pa", "or", "ur", "kn", "ml", "gu",
-    )
+    # Empty means all currently enabled registry languages. A domain may still
+    # persist an explicit allow-list, but the ingestion pipeline never embeds
+    # a source-code language list.
+    allowed_languages: tuple[str, ...] = ()
     extraction_profile: str = "standard"
     quality_profile: str = "standard"
     version: str = "1"
@@ -33,12 +31,13 @@ class DomainConfig:
         return asdict(self)
 
     def metadata(self) -> dict:
+        from app.ingestion.languages import supported_languages
         return {
             "domain_id": self.domain_id,
             "name": self.name,
             "description": self.description,
             "default_language": self.default_language,
-            "allowed_languages": list(self.allowed_languages),
+            "allowed_languages": list(self.allowed_languages or sorted(supported_languages())),
             "extraction_profile": self.extraction_profile,
             "quality_profile": self.quality_profile,
             "version": self.version,
@@ -106,7 +105,7 @@ def _load_persisted_domains() -> None:
                         name=str(entry.get("name") or domain_id),
                         description=str(entry.get("description") or f"Custom {domain_id} content"),
                         default_language=str(entry.get("default_language") or "en"),
-                        allowed_languages=tuple(entry.get("allowed_languages") or DomainConfig.allowed_languages),
+                        allowed_languages=tuple(entry.get("allowed_languages") or ()),
                         extraction_profile=str(entry.get("extraction_profile") or "standard"),
                         quality_profile=str(entry.get("quality_profile") or "standard"),
                         version=str(entry.get("version") or "1"),
@@ -170,7 +169,6 @@ def create_domain(domain_id: str, name: str | None = None, description: str | No
 
 
 def get_domain_config(domain_id: str) -> DomainConfig:
-    _load_persisted_domains()
     try:
         config = DOMAIN_CONFIGS[domain_id]
     except KeyError as exc:
@@ -190,7 +188,15 @@ def is_supported_domain(domain_id: str) -> bool:
 
 
 def require_supported_domain(domain_id: str) -> str:
-    return get_domain_config(domain_id).domain_id
+    # Do not refresh/mutate the public mapping while a caller is iterating it.
+    # API startup and explicit registry refresh still load custom domains.
+    try:
+        config = DOMAIN_CONFIGS[domain_id]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported domain_id '{domain_id}'. Supported domains: {', '.join(DOMAIN_CONFIGS)}") from exc
+    if not config.is_active:
+        raise ValueError(f"Domain_id '{domain_id}' is inactive")
+    return config.domain_id
 
 
 def domain_metadata(domain_id: str) -> dict:

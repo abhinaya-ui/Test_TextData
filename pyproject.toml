@@ -50,6 +50,7 @@ include = ["app*"]
 testpaths = ["tests"]
 addopts = "-q"
 pythonpath = ["."]
+markers = ["integration: tests requiring isolated external services"]
 
 [tool.ruff]
 line-length = 100

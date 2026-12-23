@@ -78,7 +78,11 @@ class MetricsRegistry:
 
 
 def _key(name: str, labels: dict) -> str:
-    suffix = ",".join(f"{key}={labels[key]}" for key in sorted(labels) if labels[key] is not None)
+    # IDs belong in structured logs/traces, not metric label sets. This keeps
+    # the in-process registry bounded when a corpus contains millions of jobs.
+    high_cardinality = {"job_id", "document_id", "batch_id", "record_id", "url", "request_id", "correlation_id"}
+    suffix = ",".join(f"{key}={labels[key]}" for key in sorted(labels)
+                     if labels[key] is not None and key not in high_cardinality)
     return f"{name}|{suffix}" if suffix else name
 
 

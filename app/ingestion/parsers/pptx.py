@@ -15,5 +15,8 @@ class PptxParser:
                 sections.append((i,text))
         from .base import ExtractedSection, ParsedDocument
         fname=source_filename or Path(path).name
-        out=[ExtractedSection(document_id,fname,'pptx',i,text,page_number=i,metadata={'slide_number':i,'extraction_source':'pptx_xml'},raw_text=text) for i,text in sections if text.strip()]
+        out=[ExtractedSection(document_id,fname,'pptx',i,text,page_number=i,metadata={'slide_number':i,'extraction_source':'pptx_xml'},raw_text=text,
+                              extraction_status='success' if text.strip() else 'partial',
+                              extraction_errors=[] if text.strip() else ['image-only slide; visual asset pipeline required'])
+            for i,text in sections]
         return ParsedDocument(document_id,fname,'pptx','pptx',mime_type or 'application/vnd.openxmlformats-officedocument.presentationml.presentation',iter(out),{'slide_count':len(slides),'notes_available':bool(notes)})

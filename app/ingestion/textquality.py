@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 
-from app.ingestion.languages import SCRIPT_RANGES
+from app.ingestion.languages import script_ranges
 
 MIN_SCRIPT_CHARS = 10
 VIRAMAS = set("਼्্્ொ்్್്" )
@@ -12,14 +12,19 @@ VIRAMAS = set("਼्্્ொ்్್്" )
 
 def _script_for(char: str) -> str | None:
     code = ord(char)
-    for script, (start, end) in SCRIPT_RANGES.items():
+    for script, (start, end) in script_ranges().items():
         if start <= code <= end:
             return script
     return None
 
 
+def is_script_char(char: str, script: str) -> bool:
+    return _script_for(char) == script
+
+
 def is_telugu_char(char: str) -> bool:
-    return _script_for(char) == "telugu"
+    """Compatibility alias; new code should use ``is_script_char``."""
+    return is_script_char(char, "telugu")
 
 
 def _is_letter_or_mark(char: str) -> bool:

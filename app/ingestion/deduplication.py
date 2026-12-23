@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from pathlib import Path
 from typing import Iterable
 
 from app.ingestion.languages import normalize_unicode_text
@@ -18,6 +19,41 @@ def normalize_for_hash(text: str) -> str:
 
 def content_hash(text: str) -> str:
     return hashlib.sha256(normalize_for_hash(text).encode("utf-8")).hexdigest()
+
+
+DEDUP_STRATEGIES = {
+    "document_binary": "exact_binary_document",
+    "sentence_exact": "exact_normalized_sentence",
+    "sentence_near": "near_duplicate_sentence",
+    "website_boilerplate": "repeated_website_boilerplate",
+    "ocr_native": "duplicate_ocr_native_extraction",
+    "crawl_content": "repeated_crawl_content",
+    "image_binary": "exact_binary_image",
+}
+
+
+def binary_hash(value: bytes | str | Path) -> str:
+    """Hash binary source content without normalizing or decoding it."""
+    digest = hashlib.sha256()
+    if isinstance(value, (str, Path)):
+        with Path(value).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    else:
+        digest.update(value)
+    return digest.hexdigest()
+
+
+def dedup_scope_key(scope: str, *, digest: str, document_id: str | None = None,
+                    batch_id: str | None = None, language: str | None = None,
+                    domain_id: str | None = None) -> str:
+    if scope not in {"within_document", "within_batch", "within_language", "within_domain", "global"}:
+        raise ValueError(f"Unsupported deduplication scope: {scope}")
+    prefix = {
+        "within_document": document_id, "within_batch": batch_id,
+        "within_language": language, "within_domain": domain_id, "global": "global",
+    }[scope]
+    return f"{scope}:{prefix or 'unknown'}:{digest}"
 
 
 def near_duplicate_signature(text: str) -> str:

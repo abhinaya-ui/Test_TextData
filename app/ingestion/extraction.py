@@ -26,6 +26,7 @@ from app.ingestion.parsers.json import JsonParser
 from app.ingestion.parsers.warc import WarcParser
 from app.ingestion.parsers.mediawiki import MediaWikiParser
 from app.ingestion.text_pipeline import validate_and_normalize
+from app.ingestion.normalization_pipeline import clean_text
 from app.ingestion.extraction_quality import assess_text
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ class TextExtractionService:
         *,
         source_filename: str | None = None,
         mime_type: str | None = None,
+        language: str | None = None,
     ) -> ExtractionResult:
         started = time.perf_counter()
         path = Path(file_location)
@@ -97,7 +99,12 @@ class TextExtractionService:
             metadata = dict(parsed.metadata)
             errors.extend(parsed.extraction_errors)
             text = "\n\n".join(section.extracted_text for section in sections if section.extracted_text)
-            validation, normalized_text = validate_and_normalize(text)
+            cleaning = clean_text(
+                text, source_format=file_format,
+                source_lineage={"document_id": document_id, "source_filename": filename},
+            )
+            validation, normalized_text = cleaning.validation, cleaning.normalized_text
+            metadata["normalization"] = cleaning.audit()
             errors.extend(validation.errors)
             if validation.status in {"empty", "whitespace_only"}:
                 status = validation.status
@@ -143,6 +150,7 @@ class TextExtractionService:
         *,
         source_filename: str | None = None,
         mime_type: str | None = None,
+        language: str | None = None,
     ) -> ParsedDocument:
         """Parse without joining the entire document into one giant string.
 
@@ -155,10 +163,10 @@ class TextExtractionService:
         if not path.is_file():
             raise FileNotFoundError(f"Document file does not exist: {path}")
         file_format = detect_format(filename, mime_type, path=path)
-        parsed = self.registry.parse(
-            file_format, path, mime_type, document_id=document_id,
-            source_filename=filename,
-        )
+        parser_kwargs = {"document_id": document_id, "source_filename": filename}
+        if file_format in {"pdf", "image"}:
+            parser_kwargs["language"] = language
+        parsed = self.registry.parse(file_format, path, mime_type, **parser_kwargs)
         parsed.sections = self._annotate_sections(parsed.sections)
         return parsed
 

@@ -21,6 +21,7 @@ from app.core.metrics import metrics
 # store during an isolated upload test.  New code uses the core store module
 # directly, but this public attribute was part of the original module API.
 from app.core.parquet_store import store
+from app.core.object_storage import put_source, source_exists
 
 
 class IngestionStore:
@@ -73,21 +74,27 @@ class IngestionStore:
             # Redis metadata can outlive a manually deleted upload file. Do
             # not reject a new upload as a duplicate when the original source
             # file is no longer present.
-            original_path = Path(candidate.get("file_path", ""))
-            if original_path.is_file():
+            if source_exists(candidate.get("file_path", "")):
                 duplicate = candidate
                 break
         if duplicate:
             self.was_duplicate = True
             metrics.increment("duplicate_documents", domain_id=domain_id)
             from app.core.parquet_store import store as parquet_store
+            occurrence_id = new_id()
+            duplicate_dir = settings.upload_dir / "duplicate_occurrences"
+            duplicate_dir.mkdir(parents=True, exist_ok=True)
+            retained_source = (duplicate_dir / f"{occurrence_id}{Path(filename).suffix.lower() or '.bin'}").resolve()
+            _move_without_overwrite(source_path, retained_source)
+            retained_uri = put_source(retained_source, document_id=occurrence_id, filename=filename)
             parquet_store.append("document_duplicates", [{
-                "document_id": new_id(), "canonical_document_id": duplicate["document_id"],
+                "document_id": occurrence_id, "batch_id": batch_id,
+                "canonical_document_id": duplicate["document_id"], "source_file_path": retained_uri,
                 "document_hash": digest, "filename": filename, "domain_id": domain_id,
+                "language": (source_metadata.get("language") if source_metadata else None),
                 "source_metadata": source_metadata, "duplicate_type": "exact",
-                "created_at": now(),
-            }])
-            source_path.unlink(missing_ok=True)
+                "created_at": now(), "processing_version": get_settings().processing_version,
+            }], name=f"document-duplicate-{digest}")
             job = job_for_document(duplicate["document_id"])
             return SimpleNamespace(**duplicate), SimpleNamespace(**job) if job else None
 
@@ -110,12 +117,13 @@ class IngestionStore:
         _move_without_overwrite(source_path, destination)
         if not destination.is_file():
             raise RuntimeError("Accepted upload was not durably stored")
+        retained_uri = put_source(destination, document_id=document_id, filename=filename)
         quarantined = bool(getattr(settings, "quarantine_unknown_license", False) and not license_decision.eligible)
         initial_status = "quarantined" if quarantined else "queued"
         document = {
             "document_id": document_id, "batch_id": batch_id, "domain_id": domain_id,
             "filename": filename, "original_filename": filename,
-            "sha256": digest, "file_path": str(destination),
+            "sha256": digest, "file_path": retained_uri,
             "source_type": source_type, "mime_type": mime_type,
             "file_size": destination.stat().st_size, "total_pages": total_pages,
             "completed_pages": 0, "failed_pages": 0, "status": initial_status,

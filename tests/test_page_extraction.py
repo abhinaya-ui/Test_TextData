@@ -46,7 +46,7 @@ def test_classifies_reliable_native_text_without_ocr():
 
 def test_classifies_scanned_image_page_for_ocr():
     result = classify_page(FakePage(images=[(1, 0, 1200, 1600)]), 2)
-    assert result.page_type == "scanned_image"
+    assert result.page_type == "scanned"
     assert result.route == "ocr"
 
 
@@ -55,7 +55,7 @@ def test_classifies_mixed_page_and_keeps_native_route():
         FakePage(text="Native text remains reliable alongside a figure on this page.", images=[(1, 0, 1200, 1600)]),
         3,
     )
-    assert result.page_type == "mixed"
+    assert result.page_type == "hybrid"
     assert result.route == "native"
 
 

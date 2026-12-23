@@ -73,9 +73,9 @@ def classify_page(page, page_number: int, *, min_native_text_chars: int = 30) ->
     if blank:
         page_type, route = "blank", "native"
     elif images and text_chars:
-        page_type, route = "mixed", ("native" if reliable else "ocr")
+        page_type, route = "hybrid", ("native" if reliable else "ocr")
     elif images:
-        page_type, route = "scanned_image", "ocr"
+        page_type, route = "scanned", "ocr"
     elif reliable:
         page_type, route = ("complex_layout" if complex_layout else "native_text"), "native"
     else:
